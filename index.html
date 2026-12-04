@@ -8,9 +8,9 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Fit Check">
 <title>Fit Check</title>
-<link rel="manifest" href="manifest.webmanifest">
-<link rel="apple-touch-icon" href="icon-180.png">
-<link rel="icon" type="image/png" href="icon-512.png">
+<link rel="manifest" href="manifest.webmanifest?v=2">
+<link rel="apple-touch-icon" href="shirt-180.png">
+<link rel="icon" type="image/png" href="shirt-512.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
 <style>
@@ -62,6 +62,8 @@ input,select,textarea{font:inherit;font-size:16px;color:var(--ink);background:va
 label.f{display:block;font-weight:600;font-size:14px;color:var(--mute);margin:16px 0 8px}
 .chips{display:flex;gap:8px;margin:4px -16px 4px;padding:4px 16px;overflow-x:auto;scrollbar-width:none}
 .chips::-webkit-scrollbar{display:none}
+#cats{flex-wrap:wrap;overflow:visible;margin:4px 0;padding:4px 0}
+#cats .chip{min-height:38px;padding:0 13px;font-size:14px}
 .chip{flex:none;min-height:42px;padding:0 16px;border-radius:999px;background:var(--chip);border:1px solid var(--line);color:var(--ink);font-weight:500}
 .chip[aria-pressed=true]{background:var(--ink);color:#141416;border-color:transparent;box-shadow:0 0 24px -4px rgba(215,169,255,.5)}
 .glass{background:var(--card);border:1px solid var(--line);border-radius:26px;-webkit-backdrop-filter:blur(20px);backdrop-filter:blur(20px)}
@@ -254,6 +256,6 @@ nav button[aria-current=page] svg{stroke:url(#holo);filter:drop-shadow(0 0 6px r
   </div>
 </div>
 
-<script type="module" src="app.js"></script>
+<script type="module" src="app.js?v=3"></script>
 </body>
 </html>

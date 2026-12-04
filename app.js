@@ -3,14 +3,18 @@
 const SDK_URL = "https://cdn.jsdelivr.net/npm/@anthropic-ai/sdk@1.17.0/+esm";
 const MODEL = "claude-opus-5-5";
 
-const CATS = ["top","bottom","dress","outerwear","shoes","accessory"];
-const CAT_LABEL = {top:"Tops",bottom:"Bottoms",dress:"Dresses",outerwear:"Outerwear",shoes:"Shoes",accessory:"Accessories"};
+const CATS = ["pants","buttonup","tshirt","shorts","tie","belt","shoes","quarterzip","outerwear","other"];
+const CAT_LABEL = {pants:"Pants",buttonup:"Button-ups",tshirt:"T-shirts",shorts:"Shorts",tie:"Ties",belt:"Belts",shoes:"Shoes",quarterzip:"Quarter zips",outerwear:"Jackets / Outerwear",other:"Other"};
+const TOPS = ["tshirt","buttonup","quarterzip","other"], BOTTOMS = ["pants","shorts"];
+// pieces saved before the new tabs used these older names
+const OLD_CATS = {top:"tshirt",bottom:"pants",dress:"other",accessory:"other"};
+const normCat = c => CATS.includes(c) ? c : OLD_CATS[c] || "other";
 const OCCASIONS = ["Everyday","School / work","Date night","Party","Gym","Formal event"];
 const HEART_PATH = "M12 20.5s-7.5-4.6-9.3-9.4C1.6 8 3.4 4.5 7 4.5c2.1 0 3.7 1.2 5 3 1.3-1.8 2.9-3 5-3 3.6 0 5.4 3.5 4.3 6.6-1.8 4.8-9.3 9.4-9.3 9.4z";
 const HEART = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${HEART_PATH}"/></svg>`;
 const SPARK = `<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2l1.9 6.1L20 10l-6.1 1.9L12 18l-1.9-6.1L4 10l6.1-1.9zM19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9z"/></svg>`;
 const SCAN_MSGS = ["Reading every piece…","Building colour stories…","Balancing proportions…","Matching the dress code…","Mixing textures…","Picking the shoes…","Final mirror check…"];
-const ORDER = ["outerwear", "top", "dress", "bottom", "shoes", "accessory"];
+const ORDER = ["outerwear","quarterzip","buttonup","tshirt","other","tie","belt","pants","shorts","shoes"];
 const HEX = /^#[0-9a-f]{6}$/i;
 const $ = s => document.querySelector(s);
 const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -84,7 +88,7 @@ const TAG_SCHEMA = {type: "object", additionalProperties: false,
   required: ["name","category","color","pattern","material","fit","formality","style","warmth"],
   properties: {
     name: {type: "string", description: "short specific name, e.g. Cropped olive bomber jacket"},
-    category: {type: "string", enum: CATS},
+    category: {type: "string", enum: CATS, description: "pants = jeans, trousers, chinos, joggers; buttonup = any shirt with buttons down the front (dress shirts, oxfords, flannels, overshirts); tshirt = t-shirts, polos, tank tops; shorts; tie; belt; shoes = any footwear; quarterzip = quarter-zip pullovers; outerwear = jackets, coats, blazers, vests; other = anything else (hoodies, sweaters, hats, bags, jewellery)"},
     color: {type: "string", description: "exact main shade(s), e.g. washed charcoal"},
     pattern: {type: "string", description: "solid, or the pattern"},
     material: {type: "string", description: "likely fabric"},
@@ -132,7 +136,7 @@ document.querySelectorAll("nav button").forEach(b => b.addEventListener("click",
 /* ================= closet ================= */
 function renderCats() {
   const counts = {}; S.items.forEach(i => counts[i.category] = (counts[i.category] || 0) + 1);
-  $("#cats").innerHTML = [["all", `All ${S.items.length}`], ...CATS.filter(c => counts[c]).map(c => [c, `${CAT_LABEL[c]} ${counts[c]}`])]
+  $("#cats").innerHTML = [["all", `All ${S.items.length}`], ...CATS.filter(c => c !== "other" || counts[c]).map(c => [c, `${CAT_LABEL[c]} ${counts[c] || 0}`])]
     .map(([k, l]) => `<button class="chip" data-c="${k}" aria-pressed="${S.cat === k}">${esc(l)}</button>`).join("");
 }
 function renderCloset() {
@@ -140,7 +144,7 @@ function renderCloset() {
   const list = S.items.filter(i => S.cat === "all" || i.category === S.cat);
   $("#closet").innerHTML = list.length ? list.map(i =>
     `<button class="item${i.tagging ? " busy" : ""}" data-id="${esc(i.id)}"><img src="${esc(i.img)}" alt="${esc(i.name)}"><span>${esc(i.tagging ? "Tagging…" : i.name)}</span></button>`).join("")
-    : `<div class="empty" style="grid-column:1/-1">Your closet is empty. Tap <b>+ Add clothes</b> — on iPhone you can shoot straight from the camera.</div>`;
+    : `<div class="empty" style="grid-column:1/-1">${S.cat === "all" ? "Your closet is empty." : `No ${esc(CAT_LABEL[S.cat].toLowerCase())} yet.`} Tap <b>+ Add clothes</b> — on iPhone you can shoot straight from the camera.</div>`;
   const n = S.items.length;
   $("#bigCount").textContent = n;
   $("#count").textContent = `${n} piece${n === 1 ? "" : "s"}`;
@@ -162,9 +166,9 @@ $("#add").addEventListener("change", async e => {
     $("#cstatus").textContent = `Adding ${n + 1} of ${files.length}…`;
     try {
       const img = await shrink(files[n], 520, 0.72);
-      const item = {id: newId("i"), img, name: "New piece", category: "top", color: "", added: Date.now(), tagging: true};
+      const item = {id: newId("i"), img, name: "New piece", category: "other", color: "", added: Date.now(), tagging: true};
       S.items.unshift(item); renderCloset();
-      try { const t = await tagItem(img); Object.assign(item, t, {category: CATS.includes(t.category) ? t.category : "top"}); }
+      try { const t = await tagItem(img); Object.assign(item, t, {category: normCat(t.category)}); }
       catch (err) { warned = aiError(err); }
       item.tagging = false;
       const {tagging, ...body} = item; await dbPut("items", body);
@@ -240,7 +244,7 @@ $("#importIn").addEventListener("change", async e => {
     const d = JSON.parse(await f.text());
     const okImg = v => typeof v === "string" && v.startsWith("data:image/");
     const items = (Array.isArray(d.items) ? d.items : []).filter(i => i && typeof i.id === "string" && okImg(i.img))
-      .map(i => ({...i, category: CATS.includes(i.category) ? i.category : "top", name: String(i.name || "Piece")}));
+      .map(i => ({...i, category: normCat(i.category), name: String(i.name || "Piece")}));
     const saved = (Array.isArray(d.saved) ? d.saved : []).filter(l => l && typeof l.id === "string" && Array.isArray(l.itemIds));
     for (const i of items) await dbPut("items", i);
     for (const l of saved) await dbPut("saved", l);
@@ -368,7 +372,7 @@ Think like a stylist:
 - Formality: every piece within about one formality level of the occasion and of each other.
 - Texture and pattern: mix fabrics for depth; at most one loud pattern unless patterns share a colour.
 - Practicality: match warmth to the occasion and any weather mentioned.
-- Completeness: a top + bottom or a dress, plus shoes and outerwear/accessories whenever the closet has suitable ones.
+- Completeness: a shirt (t-shirt, button-up or quarter zip) + pants or shorts, plus shoes, and a jacket, belt or tie whenever they suit the occasion and the closet has them. A quarter zip or jacket can layer over a shirt. Ties go only with button-ups; a belt goes with pants or shorts that have belt loops.
 - Variety: each outfit genuinely different; reuse a piece only if the closet is small.
 Trust the photos over the text tags when they disagree. Use item ids exactly as given. Score honestly: 10 = flawless for this occasion.
 Give 3 to 4 outfits, best first.`;
@@ -377,13 +381,13 @@ $("#go").addEventListener("click", async () => {
   const st = $("#ostatus"); st.className = "status"; st.textContent = "";
   if (!getKey()) { st.className = "status err"; st.textContent = "Add your Claude API key in the Me tab first."; return; }
   const items = S.items.filter(i => !i.tagging);
-  const has = c => items.some(i => i.category === c);
-  if (items.length < 2 || !(has("dress") || (has("top") && has("bottom")))) {
-    st.className = "status err"; st.textContent = "Add at least a top and a bottom (or a dress) in Closet first."; return;
+  const has = cs => items.some(i => cs.includes(i.category));
+  if (!has(TOPS) || !has(BOTTOMS)) {
+    st.className = "status err"; st.textContent = "Add at least one shirt and one pair of pants or shorts in Closet first."; return;
   }
   const f = (v, d = "?") => v || d;
   const pics = items.slice(0, 60);
-  const list = items.map(i => `- id ${i.id}: ${i.name} | ${i.category} | colour: ${f(i.color)} | pattern: ${f(i.pattern)} | fabric: ${f(i.material)} | fit: ${f(i.fit)} | formality: ${f(i.formality)}/5 | style: ${f(i.style)} | warmth: ${f(i.warmth)}`).join("\n");
+  const list = items.map(i => `- id ${i.id}: ${i.name} | ${CAT_LABEL[i.category] || i.category} | colour: ${f(i.color)} | pattern: ${f(i.pattern)} | fabric: ${f(i.material)} | fit: ${f(i.fit)} | formality: ${f(i.formality)}/5 | style: ${f(i.style)} | warmth: ${f(i.warmth)}`).join("\n");
   const content = [];
   if (S.profile.photo) content.push({type: "text", text: "Photo of the person (build and proportions only — see privacy rule):"}, img64(S.profile.photo));
   pics.forEach(p => content.push({type: "text", text: `Item ${p.id}:`}, img64(p.img)));
@@ -411,7 +415,7 @@ $("#go").addEventListener("click", async () => {
 /* ================= start ================= */
 async function load() {
   const [items, saved, profile] = await Promise.all([dbAll("items"), dbAll("saved"), kvGet("profile")]);
-  S.items = items.sort((a, b) => (b.added || 0) - (a.added || 0));
+  S.items = items.map(i => ({...i, category: normCat(i.category)})).sort((a, b) => (b.added || 0) - (a.added || 0));
   S.saved = saved.sort((a, b) => (b.saved || 0) - (a.saved || 0));
   if (profile) S.profile = {photo: "", style: "", ...profile};
   renderCloset(); renderMe(); renderSaved(); renderLooks(false);

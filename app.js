@@ -20,7 +20,7 @@ const $ = s => document.querySelector(s);
 const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const newId = p => p + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
 
-const S = {items: [], profile: {photo: "", style: ""}, saved: [], occ: "Everyday", cat: "all", looks: [], editId: null};
+const S = {items: [], profile: {photo: "", style: ""}, saved: [], occ: "Everyday", cat: "all", looks: [], editId: null, trying: new Set(), orig: new Set()};
 
 const hr = new Date().getHours();
 $("#hello").textContent = `What are we wearing ${hr < 12 ? "this morning" : hr < 17 ? "today" : "tonight"}?`;
@@ -82,6 +82,70 @@ function aiError(e) {
   if (SDK && e instanceof SDK.APIConnectionError) return "Couldn't reach Claude. Check your internet connection.";
   if (SDK && e instanceof SDK.APIError) return `Claude error: ${e.message}`;
   return "Something went wrong. Try again.";
+}
+
+/* ================= virtual try-on (Google Gemini image model) ================= */
+// Claude can't draw images, so the try-on uses Gemini's image model with your own Google AI Studio key.
+const GEM = "https://generativelanguage.googleapis.com/v1beta";
+const IMG_MODELS = ["gemini-3.1-flash-image", "gemini-3-pro-image", "gemini-2.5-flash-image"];
+const getGKey = () => { try { return localStorage.getItem("fc_gkey") || ""; } catch (e) { return ""; } };
+const getGModel = () => { try { return localStorage.getItem("fc_gmodel") || IMG_MODELS[IMG_MODELS.length - 1]; } catch (e) { return IMG_MODELS[IMG_MODELS.length - 1]; } };
+async function gem(path, body) {
+  const r = await fetch(`${GEM}/${path}`, {method: body ? "POST" : "GET",
+    headers: {"x-goog-api-key": getGKey(), ...(body ? {"content-type": "application/json"} : {})},
+    body: body ? JSON.stringify(body) : undefined});
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw {code: "gem", status: r.status, message: j.error?.message || `HTTP ${r.status}`};
+  return j;
+}
+// pick the best image model this key can use
+async function pickImageModel() {
+  const j = await gem("models?pageSize=1000");
+  const names = (j.models || []).filter(m => (m.supportedGenerationMethods || []).includes("generateContent"))
+    .map(m => m.name.replace(/^models\//, ""));
+  const rank = n => { const i = IMG_MODELS.findIndex(p => n.startsWith(p)); return i < 0 ? 99 : i * 2 + (/preview|exp/.test(n) ? 1 : 0); };
+  const best = names.filter(n => /-image/.test(n) && rank(n) < 99).sort((a, b) => rank(a) - rank(b))[0];
+  if (!best) throw {code: "gem", message: "This key has no Gemini image model available."};
+  localStorage.setItem("fc_gmodel", best);
+  return best;
+}
+const inline = dataUrl => ({inline_data: {mime_type: dataUrl.slice(5, dataUrl.indexOf(";")), data: dataUrl.split(",")[1]}});
+async function tryOn(look) {
+  if (!getGKey()) throw {code: "nogkey"};
+  if (!S.profile.photo) throw {code: "nophoto"};
+  const pieces = (look.itemIds || []).map(id => S.items.find(x => x.id === id)).filter(Boolean)
+    .sort((a, b) => ORDER.indexOf(a.category) - ORDER.indexOf(b.category));
+  if (!pieces.length) throw {code: "gem", message: "These pieces were removed from your closet."};
+  const parts = [{text: "IMAGE 1 — the person:"}, inline(S.profile.photo)];
+  pieces.forEach((p, n) => parts.push({text: `IMAGE ${n + 2} — garment: ${p.name} (${CAT_LABEL[p.category] || p.category}${p.color ? ", " + p.color : ""}${p.fit ? ", " + p.fit + " fit" : ""})`}, inline(p.img)));
+  parts.push({text: `Virtual try-on. Create one photorealistic photo of the exact same person from IMAGE 1 wearing this complete outfit: ${pieces.map(p => p.name).join(", ")}.
+- Keep the person identical: same face, hair, skin tone, body shape, height and proportions. Keep the same pose, camera angle, lighting and background where possible.
+- Replace whatever they are currently wearing with ONLY the garments shown in images 2 onwards. Reproduce each garment faithfully: exact colour, pattern, fabric texture, logos, collar, buttons and length.
+- Dress them the way a stylist would: layers in a natural order (jacket or quarter zip over the shirt, tie under the collar, belt at the waist). ${look.tip ? `Styling note: ${look.tip}` : ""}
+- Show the full outfit head to toe, including the shoes, if the frame allows. Realistic drape, folds and fit for their body — no mannequin look, no text, no collage.`});
+  const model = getGModel();
+  const body = {contents: [{role: "user", parts}], generationConfig: {responseModalities: ["IMAGE"], imageConfig: {aspectRatio: "3:4"}}};
+  let r;
+  try { r = await gem(`models/${model}:generateContent`, body); }
+  catch (e) {
+    if (e.status !== 404) throw e;
+    r = await gem(`models/${await pickImageModel()}:generateContent`, body); // saved model was retired; pick a new one
+  }
+  const out = (r.candidates?.[0]?.content?.parts || []).find(p => p.inlineData || p.inline_data);
+  if (!out) throw {code: "noimg", reason: r.promptFeedback?.blockReason || r.candidates?.[0]?.finishReason};
+  const d = out.inlineData || out.inline_data;
+  const blob = await (await fetch(`data:${d.mimeType || d.mime_type};base64,${d.data}`)).blob();
+  return shrink(blob, 1100, 0.85);
+}
+function tryError(e) {
+  if (e?.code === "nogkey") return "Add your Google AI Studio key in the Me tab to use try-on.";
+  if (e?.code === "nophoto") return "Add a photo of yourself in the Me tab first.";
+  if (e?.code === "noimg") return `The image model didn't return a picture${e.reason ? ` (${String(e.reason).toLowerCase().replace(/_/g, " ")})` : ""}. Try again, or try a different photo of yourself.`;
+  if (e?.status === 400 && /api key/i.test(e.message)) return "That Google key isn't working. Check it in the Me tab.";
+  if (e?.status === 429) return "Google says you've hit your limit. Wait a minute, or check billing on your AI Studio key.";
+  if (e?.code === "gem") return `Try-on error: ${e.message}`;
+  if (e instanceof TypeError) return "Couldn't reach Google. Check your internet connection.";
+  return "Try-on failed. Try again.";
 }
 
 const TAG_SCHEMA = {type: "object", additionalProperties: false,
@@ -205,6 +269,7 @@ function renderMe() {
   $("#refBox").innerHTML = S.profile.photo ? `<img src="${esc(S.profile.photo)}" alt="Your reference photo">` : `<div class="ph">No photo yet</div>`;
   $("#style").value = S.profile.style || "";
   $("#kstatus").textContent = getKey() ? "Key saved on this phone." : "No key yet.";
+  $("#gstatus").textContent = getGKey() ? `Key saved on this phone (${getGModel()}).` : "No key yet.";
 }
 async function saveProfile() {
   try { await kvSet("profile", {photo: S.profile.photo, style: S.profile.style}); $("#mstatus").textContent = "Saved."; }
@@ -224,6 +289,15 @@ $("#saveKey").addEventListener("click", async () => {
   $("#key").value = ""; st.textContent = "Checking…";
   try { await (await getClient()).models.retrieve(MODEL); st.textContent = "Connected to Claude ✓"; }
   catch (e) { st.textContent = aiError(e); }
+});
+
+$("#saveGKey").addEventListener("click", async () => {
+  const k = $("#gkey").value.trim(), st = $("#gstatus");
+  if (!k) { try { localStorage.removeItem("fc_gkey"); localStorage.removeItem("fc_gmodel"); } catch (e) {} st.textContent = "Key removed."; return; }
+  try { localStorage.setItem("fc_gkey", k); } catch (e) { st.textContent = "This browser won't store the key."; return; }
+  $("#gkey").value = ""; st.textContent = "Checking…";
+  try { st.textContent = `Try-on ready ✓ (${await pickImageModel()})`; }
+  catch (e) { st.textContent = tryError(e); }
 });
 
 /* backup */
@@ -274,7 +348,10 @@ function lookCard(l, i, animate) {
   const pieces = (l.itemIds || []).map(id => S.items.find(x => x.id === id)).filter(Boolean)
     .sort((a, b) => ORDER.indexOf(a.category) - ORDER.indexOf(b.category));
   const on = isSaved(l.id);
-  const me = S.profile.photo ? `<img class="me" src="${esc(S.profile.photo)}" alt="You">` : `<div class="me" style="display:grid;place-items:center;color:var(--mute);font-size:14px;text-align:center;padding:10px">Add your photo in Me</div>`;
+  const busy = S.trying.has(l.id), showTry = l.tryon && !S.orig.has(l.id);
+  const me = busy ? `<div class="me trying">${S.profile.photo ? `<img src="${esc(S.profile.photo)}" alt="">` : ""}<span><i class="spin"></i>Dressing you…</span></div>`
+    : showTry ? `<img class="me" src="${esc(l.tryon)}" alt="You wearing ${esc(l.title)}">`
+    : S.profile.photo ? `<img class="me" src="${esc(S.profile.photo)}" alt="You">` : `<div class="me" style="display:grid;place-items:center;color:var(--mute);font-size:14px;text-align:center;padding:10px">Add your photo in Me</div>`;
   const pal = (l.palette || []).filter(c => HEX.test(c)).slice(0, 4);
   return `<article class="look glass${animate ? " rise" : ""}" style="--d:${i * 110}ms">
     <div class="board" data-board="${esc(l.id)}">${me}<div class="stack n${pieces.length}">${pieces.map(p => `<img src="${esc(p.img)}" alt="${esc(p.name)}">`).join("")}</div>
@@ -282,7 +359,10 @@ function lookCard(l, i, animate) {
     <div class="txt"><div class="hd"><div>${l.occasion ? `<div class="occ">${esc(l.occasion)}</div>` : ""}<h3>${esc(l.title)}</h3>
       ${pal.length ? `<div class="pal">${pal.map(c => `<i style="background:${c}" title="${c}"></i>`).join("")}</div>` : ""}</div>${ring(l.score)}</div>
       <p>${esc(l.why)}</p>${l.tip ? `<p class="tip">Tip: ${esc(l.tip)}</p>` : ""}
-      <div class="pieces">${pieces.length ? pieces.map(p => `<span>${esc(p.name)}</span>`).join("") : `<span>These pieces were removed from your closet</span>`}</div></div></article>`;
+      <div class="pieces">${pieces.length ? pieces.map(p => `<span>${esc(p.name)}</span>`).join("") : `<span>These pieces were removed from your closet</span>`}</div>
+      ${pieces.length ? `<div class="row tryrow"><button class="ghost" data-try="${esc(l.id)}"${busy ? " disabled" : ""}>${busy ? `<span class="spin"></span>Trying it on…` : l.tryon ? "Redo try-on" : `${SPARK}Try it on me`}</button>
+      ${l.tryon && !busy ? `<button class="ghost" data-flip="${esc(l.id)}">${showTry ? "Show original" : "Show try-on"}</button>` : ""}</div>` : ""}
+      <p class="note tryst" data-tryst="${esc(l.id)}" role="status">${esc(l.tryErr || "")}</p></div></article>`;
 }
 function fillRings(root) {
   requestAnimationFrame(() => requestAnimationFrame(() =>
@@ -329,9 +409,9 @@ async function setHeart(id, want) {
   const look = S.looks.find(l => l.id === id) || S.saved.find(l => l.id === id);
   if (!look) return;
   if (was) S.saved = S.saved.filter(s => s.id !== id);
-  else S.saved.unshift({...look, saved: Date.now()});
+  else S.saved.unshift({...look, tryErr: undefined, saved: Date.now()});
   syncHearts(); renderSaved();
-  try { if (was) await dbDel("saved", id); else await dbPut("saved", {...look, saved: Date.now()}); }
+  try { if (was) await dbDel("saved", id); else await dbPut("saved", {...look, tryErr: undefined, saved: Date.now()}); }
   catch (e) { $("#ostatus").textContent = "Couldn't update saved looks."; }
 }
 function burst(board) {
@@ -340,8 +420,27 @@ function burst(board) {
   b.innerHTML = `<path d="${HEART_PATH}"/>`;
   board.appendChild(b); setTimeout(() => b.remove(), 850);
 }
+const rerender = () => { renderLooks(false); renderSaved(); };
+async function runTryOn(id) {
+  if (S.trying.has(id)) return;
+  const copies = [...S.looks, ...S.saved].filter(l => l.id === id);
+  if (!copies.length) return;
+  copies.forEach(l => delete l.tryErr);
+  S.trying.add(id); S.orig.delete(id); rerender();
+  try {
+    const img = await tryOn(copies[0]);
+    copies.forEach(l => l.tryon = img);
+    const s = S.saved.find(l => l.id === id);
+    if (s) await dbPut("saved", s);
+  } catch (e) { copies.forEach(l => l.tryErr = tryError(e)); }
+  S.trying.delete(id); rerender();
+}
 let lastTap = {t: 0, id: ""};
 document.addEventListener("click", e => {
+  const tb = e.target.closest("[data-try]");
+  if (tb) { runTryOn(tb.dataset.try); return; }
+  const fb = e.target.closest("[data-flip]");
+  if (fb) { const id = fb.dataset.flip; S.orig.has(id) ? S.orig.delete(id) : S.orig.add(id); rerender(); return; }
   const hb = e.target.closest("[data-heart]");
   if (hb) { const id = hb.dataset.heart; setHeart(id, !isSaved(id)); if (isSaved(id)) burst(hb.closest(".board")); return; }
   const board = e.target.closest("[data-board]");

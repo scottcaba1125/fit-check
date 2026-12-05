@@ -161,6 +161,12 @@ nav button[aria-current=page] svg{stroke:url(#holo);filter:drop-shadow(0 0 6px r
 .settings h3{margin-top:4px}
 .settings .sep{height:1px;background:var(--line);margin:22px 0}
 .settings a{color:#d7a9ff}
+.board .me.trying{position:relative;overflow:hidden}
+.me.trying img{width:100%;height:100%;object-fit:cover;filter:blur(6px) grayscale(.3);opacity:.5}
+.me.trying span{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;gap:10px;font-weight:600;color:var(--ink)}
+.me.trying::after{content:"";position:absolute;left:0;right:0;height:120px;top:-120px;background:linear-gradient(180deg,transparent,rgba(215,169,255,.4),transparent);animation:beam 1.8s ease-in-out infinite}
+.tryrow{margin-top:14px}.tryrow button{min-height:42px;padding:0 16px;font-size:15px}.tryrow svg{width:18px;height:18px}
+.tryst{margin:8px 0 0;color:var(--err)}.tryst:empty{display:none}
 </style>
 </head>
 <body>
@@ -206,7 +212,7 @@ nav button[aria-current=page] svg{stroke:url(#holo);filter:drop-shadow(0 0 6px r
   <section id="v-me" class="view">
     <div class="top"><span class="brand">Fit Check</span></div>
     <h1>About you</h1>
-    <p class="sub">Claude uses your photo only for your build and proportions — never your face. It stays on this phone.</p>
+    <p class="sub">Claude uses your photo only for your build and proportions — never your face. It's saved only on this phone. If you use "Try it on me", the photo is also sent to Google's image model to make the picture.</p>
     <div class="ref glass">
       <div class="frame" id="refBox"><div class="ph">No photo yet</div></div>
       <div>
@@ -223,6 +229,12 @@ nav button[aria-current=page] svg{stroke:url(#holo);filter:drop-shadow(0 0 6px r
       <label class="f" for="key">API key</label>
       <input id="key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="sk-ant-…">
       <div class="row" style="margin-top:12px"><button id="saveKey">Save key</button><span class="note" id="kstatus" role="status"></span></div>
+      <div class="sep"></div>
+      <h3>Try-on connection</h3>
+      <p class="note">Claude can't draw pictures, so "Try it on me" uses Google's Gemini image model to put the outfit on your photo. Get a key at <a href="https://aistudio.google.com/apikey">aistudio.google.com/apikey</a>. Image generation usually needs billing turned on for that key, and costs a few cents per try-on. The key is stored only on this phone and sent only to Google.</p>
+      <label class="f" for="gkey">Google AI Studio key</label>
+      <input id="gkey" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="AIza…">
+      <div class="row" style="margin-top:12px"><button id="saveGKey">Save key</button><span class="note" id="gstatus" role="status"></span></div>
       <div class="sep"></div>
       <h3>Backup</h3>
       <p class="note">Save your whole closet to Files, or bring one in from the old Fit Check.</p>
@@ -256,6 +268,6 @@ nav button[aria-current=page] svg{stroke:url(#holo);filter:drop-shadow(0 0 6px r
   </div>
 </div>
 
-<script type="module" src="app.js?v=3"></script>
+<script type="module" src="app.js?v=4"></script>
 </body>
 </html>

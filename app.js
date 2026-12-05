@@ -20,7 +20,9 @@ const $ = s => document.querySelector(s);
 const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const newId = p => p + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
 
-const S = {items: [], profile: {photo: "", style: ""}, saved: [], occ: "Everyday", cat: "all", looks: [], editId: null, trying: new Set(), orig: new Set(), renaming: null};
+const S = {items: [], profile: {photo: "", style: ""}, saved: [], occ: "Everyday", cat: "all", looks: [], editId: null, trying: new Set(), orig: new Set(), renaming: null,
+  try: {sel: {}, adj: {}, base: {}, cat: "tshirt", active: null, dims: {Sw: 600, Sh: 1000}, ai: null, showAi: true, aiBusy: false}, pick: null};
+const cleaning = new Set();
 
 const hr = new Date().getHours();
 $("#hello").textContent = `What are we wearing ${hr < 12 ? "this morning" : hr < 17 ? "today" : "tonight"}?`;
@@ -166,8 +168,23 @@ function tryError(e) {
   return "Try-on failed. Try again.";
 }
 
+const BOX = {type: "array", items: {type: "integer"}, description: "[x0,y0,x1,y1]: a tight box around the garment only (around both shoes if it's a pair), each value 0-1000 as a fraction of the image's width (x) or height (y)"};
+const PT = {type: "array", items: {type: "integer"}, description: "[x,y], each 0-1000 as a fraction of image width / height"};
+const LOCATE_SCHEMA = {type: "object", additionalProperties: false, required: ["box"], properties: {box: BOX}};
+const BODY_SCHEMA = {type: "object", additionalProperties: false,
+  required: ["fullBody","neck","shoulderL","shoulderR","waist","hipL","hipR","ankle","feet"],
+  properties: {fullBody: {type: "boolean", description: "true if head to feet are all in frame"},
+    neck: {...PT, description: "base of the neck, [x,y] 0-1000"}, shoulderL: {...PT, description: "outer shoulder point on the image's left, [x,y] 0-1000"},
+    shoulderR: {...PT, description: "outer shoulder point on the image's right, [x,y] 0-1000"}, waist: {...PT, description: "centre of the natural waist / belt line, [x,y] 0-1000"},
+    hipL: {...PT, description: "outer hip point on the image's left"}, hipR: {...PT, description: "outer hip point on the image's right"},
+    ankle: {...PT, description: "midpoint between the ankles (bottom edge of the photo if cut off)"}, feet: {type: "integer", description: "y of the soles, 0-1000"}}};
+const RATE_SCHEMA = {type: "object", additionalProperties: false, required: ["title","score","palette","why","tip"],
+  properties: {title: {type: "string", description: "2-4 word evocative name"}, score: {type: "integer", description: "1-10, honest"},
+    palette: {type: "array", items: {type: "string"}, description: "the outfit's 3 main colours as #rrggbb"},
+    why: {type: "string", description: "1-2 sentences on what works and what doesn't: colour, proportion, formality"},
+    tip: {type: "string", description: "one concrete move: a swap from the pieces they own, a tuck, roll or layer"}}};
 const TAG_SCHEMA = {type: "object", additionalProperties: false,
-  required: ["name","category","color","pattern","material","fit","formality","style","warmth"],
+  required: ["name","category","color","pattern","material","fit","formality","style","warmth","box"],
   properties: {
     name: {type: "string", description: "short specific name, e.g. Cropped olive bomber jacket"},
     category: {type: "string", enum: CATS, description: "pants = jeans, trousers, chinos, joggers; buttonup = any shirt with buttons down the front (dress shirts, oxfords, flannels, overshirts); tshirt = t-shirts, polos, tank tops; shorts; tie; belt; shoes = any footwear; quarterzip = quarter-zip pullovers; outerwear = jackets, coats, blazers, vests; other = anything else (hoodies, sweaters, hats, bags, jewellery)"},
@@ -177,7 +194,8 @@ const TAG_SCHEMA = {type: "object", additionalProperties: false,
     fit: {type: "string", description: "e.g. oversized, relaxed, slim, cropped, wide-leg"},
     formality: {type: "integer", description: "1 = gym/lounge, 3 = smart casual, 5 = black tie"},
     style: {type: "string", description: "2-4 words"},
-    warmth: {type: "string", enum: ["light", "medium", "warm"]}}};
+    warmth: {type: "string", enum: ["light", "medium", "warm"]},
+    box: BOX}};
 const OUTFIT_SCHEMA = {type: "object", additionalProperties: false, required: ["outfits", "closetNote"],
   properties: {
     outfits: {type: "array", items: {type: "object", additionalProperties: false,
@@ -207,11 +225,170 @@ function shrink(file, max, q) {
   });
 }
 
+const loadImg = src => new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = () => rej(new Error("Couldn't read that photo")); i.src = src; });
+const mk = (w, h) => { const c = document.createElement("canvas"); c.width = w; c.height = h; return c; };
+const dimsOf = im => [im.naturalWidth || im.width, im.naturalHeight || im.height];
+
+/* ================= background removal =================
+   Claude finds the piece (a bounding box); this code then separates it from the background:
+   colour models of "background" and "garment" are learned from outside/inside the box, the background
+   is flood-filled in from the edges (stopping at strong edges), refined three times, then cleaned and feathered. */
+function segment(im, box) {
+  const [nw, nh] = dimsOf(im), k = Math.min(1, 300 / Math.max(nw, nh));
+  const W = Math.max(8, Math.round(nw * k)), H = Math.max(8, Math.round(nh * k)), N = W * H;
+  const cx = mk(W, H).getContext("2d", {willReadFrequently: true});
+  cx.drawImage(im, 0, 0, W, H);
+  const d = cx.getImageData(0, 0, W, H).data;
+  const ok = Array.isArray(box) && box.length === 4 && box.every(v => isFinite(+v)) && +box[2] > +box[0] && +box[3] > +box[1];
+  const [a0, a1, a2, a3] = ok ? box.map(v => Math.max(0, Math.min(1, +v / 1000))) : [.02, .02, .98, .98];
+  const m = .04, X0 = (a0 - m) * W, Y0 = (a1 - m) * H, X1 = (a2 + m) * W, Y1 = (a3 + m) * H;
+  const iw = (a2 - a0) * .3, ih = (a3 - a1) * .3;
+  const I0 = (a0 + iw) * W, J0 = (a1 + ih) * H, I1 = (a2 - iw) * W, J1 = (a3 - ih) * H;
+  const q = new Uint16Array(N), outside = new Uint8Array(N);
+  let fgSet = new Uint8Array(N), bgSet;
+  for (let y = 0, i = 0; y < H; y++) for (let x = 0; x < W; x++, i++) {
+    q[i] = (d[i * 4] >> 4) << 8 | (d[i * 4 + 1] >> 4) << 4 | (d[i * 4 + 2] >> 4);
+    outside[i] = (x < 2 || y < 2 || x >= W - 2 || y >= H - 2 || x < X0 || x > X1 || y < Y0 || y > Y1) ? 1 : 0;
+    fgSet[i] = (x >= I0 && x <= I1 && y >= J0 && y <= J1) ? 1 : 0;
+  }
+  bgSet = outside;
+  const hist = set => {
+    const h = new Float32Array(4096); let n = 0;
+    for (let i = 0; i < N; i++) if (set[i]) { h[q[i]]++; n++; }
+    const s = new Float32Array(4096);
+    for (let r = 0; r < 16; r++) for (let g = 0; g < 16; g++) for (let b = 0; b < 16; b++) {
+      const j = r << 8 | g << 4 | b; let v = h[j] * 2, c = 2;
+      if (r > 0) { v += h[j - 256]; c++; } if (r < 15) { v += h[j + 256]; c++; }
+      if (g > 0) { v += h[j - 16]; c++; } if (g < 15) { v += h[j + 16]; c++; }
+      if (b > 0) { v += h[j - 1]; c++; } if (b < 15) { v += h[j + 1]; c++; }
+      s[j] = v / c / Math.max(1, n) + 1e-5;
+    }
+    return [s, n];
+  };
+  let bg = new Uint8Array(N);
+  const Q = new Int32Array(N), score = new Float32Array(N);
+  for (let pass = 0; pass < 3; pass++) {
+    const [hb, nb] = hist(bgSet), [hf, nf] = hist(fgSet);
+    if (nf < 40 || nb < 40) break;
+    for (let i = 0; i < N; i++) score[i] = Math.log(hb[q[i]] / hf[q[i]]);
+    bg = new Uint8Array(N); let qh = 0, qt = 0;
+    for (let i = 0; i < N; i++) if (outside[i]) { bg[i] = 1; Q[qt++] = i; }
+    while (qh < qt) {
+      const i = Q[qh++], x = i % W;
+      for (const j of [x > 0 ? i - 1 : -1, x < W - 1 ? i + 1 : -1, i - W, i + W]) {
+        if (j < 0 || j >= N || bg[j]) continue;
+        const diff = Math.abs(d[i * 4] - d[j * 4]) + Math.abs(d[i * 4 + 1] - d[j * 4 + 1]) + Math.abs(d[i * 4 + 2] - d[j * 4 + 2]);
+        if (score[j] > .4 || (score[j] > -1.2 && diff < 16)) { bg[j] = 1; Q[qt++] = j; }
+      }
+    }
+    bgSet = bg; fgSet = new Uint8Array(N);
+    for (let i = 0; i < N; i++) if (!bg[i]) fgSet[i] = 1;
+  }
+  let fg = new Uint8Array(N);
+  for (let i = 0; i < N; i++) fg[i] = bg[i] ? 0 : 1;
+  for (let p = 0; p < 2; p++) {               // majority smoothing
+    const o = new Uint8Array(N);
+    for (let y = 1; y < H - 1; y++) for (let x = 1; x < W - 1; x++) {
+      const i = y * W + x;
+      const s = fg[i - W - 1] + fg[i - W] + fg[i - W + 1] + fg[i - 1] + fg[i] + fg[i + 1] + fg[i + W - 1] + fg[i + W] + fg[i + W + 1];
+      o[i] = s >= 5 ? 1 : 0;
+    }
+    fg = o;
+  }
+  const lab = new Int32Array(N).fill(-1), areas = [];   // keep the main piece(s): a pair of shoes stays two parts
+  for (let s = 0; s < N; s++) {
+    if (!fg[s] || lab[s] >= 0) continue;
+    const id = areas.length; let qh = 0, qt = 0; Q[qt++] = s; lab[s] = id;
+    while (qh < qt) {
+      const i = Q[qh++], x = i % W;
+      for (const j of [x > 0 ? i - 1 : -1, x < W - 1 ? i + 1 : -1, i - W, i + W])
+        if (j >= 0 && j < N && fg[j] && lab[j] < 0) { lab[j] = id; Q[qt++] = j; }
+    }
+    areas.push(qt);
+  }
+  const big = Math.max(0, ...areas), keep = areas.map(a => a >= Math.max(big * .12, N * .002));
+  for (let i = 0; i < N; i++) fg[i] = fg[i] && keep[lab[i]] ? 1 : 0;
+  const reach = new Uint8Array(N); let qh = 0, qt = 0;   // fill holes enclosed by the piece
+  for (let i = 0; i < N; i++) { const x = i % W, y = (i / W) | 0; if ((x === 0 || y === 0 || x === W - 1 || y === H - 1) && !fg[i]) { reach[i] = 1; Q[qt++] = i; } }
+  while (qh < qt) {
+    const i = Q[qh++], x = i % W;
+    for (const j of [x > 0 ? i - 1 : -1, x < W - 1 ? i + 1 : -1, i - W, i + W])
+      if (j >= 0 && j < N && !fg[j] && !reach[j]) { reach[j] = 1; Q[qt++] = j; }
+  }
+  let area = 0;
+  for (let i = 0; i < N; i++) { if (!reach[i]) fg[i] = 1; area += fg[i]; }
+  let rough = false;
+  if (area < N * .03 || area > N * .97) {            // couldn't separate it: fall back to the box
+    rough = true;
+    for (let y = 0, i = 0; y < H; y++) for (let x = 0; x < W; x++, i++) fg[i] = x >= a0 * W && x <= a2 * W && y >= a1 * H && y <= a3 * H ? 1 : 0;
+  }
+  const out = mk(W, H), ox = out.getContext("2d"), od = ox.createImageData(W, H);
+  for (let y = 0, i = 0; y < H; y++) for (let x = 0; x < W; x++, i++) {   // feather the edge
+    let s = 0, c = 0;
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+      const yy = y + dy, xx = x + dx; if (yy < 0 || xx < 0 || yy >= H || xx >= W) continue; s += fg[yy * W + xx]; c++;
+    }
+    od.data[i * 4 + 3] = Math.round(Math.max(0, Math.min(1, (s / c - .25) / .75)) * 255);
+  }
+  ox.putImageData(od, 0, 0);
+  return {mask: out, rough};
+}
+function cutCanvas(im, maskSrc) {
+  const [w, h] = dimsOf(im), c = mk(w, h), x = c.getContext("2d", {willReadFrequently: true});
+  x.imageSmoothingQuality = "high";
+  x.drawImage(maskSrc, 0, 0, w, h); x.globalCompositeOperation = "source-in"; x.drawImage(im, 0, 0, w, h);
+  const d = x.getImageData(0, 0, w, h).data; let x0 = w, y0 = h, x1 = -1, y1 = -1, lum = 0, n = 0;
+  for (let y = 0; y < h; y++) for (let X = 0; X < w; X++) {
+    const i = (y * w + X) * 4, a = d[i + 3];
+    if (a > 40) { if (X < x0) x0 = X; if (X > x1) x1 = X; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+    if (a > 200) { lum += .299 * d[i] + .587 * d[i + 1] + .114 * d[i + 2]; n++; }
+  }
+  if (x1 < 0) return null;
+  const cw = x1 - x0 + 1, ch = y1 - y0 + 1, out = mk(cw, ch);
+  out.getContext("2d").drawImage(c, x0, y0, cw, ch, 0, 0, cw, ch);
+  return {c: out, lum: n ? lum / n : 128};
+}
+// White product card; very pale pieces (a white tee) get a soft grey card so they don't vanish.
+function composeCard(im, maskSrc) {
+  const cut = cutCanvas(im, maskSrc); if (!cut) return null;
+  const W = 480, H = 640, o = mk(W, H), x = o.getContext("2d");
+  x.fillStyle = cut.lum > 205 ? "#e3e3e7" : "#ffffff"; x.fillRect(0, 0, W, H);
+  const k = Math.min(W * .8 / cut.c.width, H * .8 / cut.c.height, 3), dw = cut.c.width * k, dh = cut.c.height * k;
+  x.shadowColor = "rgba(0,0,0,.16)"; x.shadowBlur = 24; x.shadowOffsetY = 10; x.imageSmoothingQuality = "high";
+  x.drawImage(cut.c, (W - dw) / 2, (H - dh) / 2, dw, dh);
+  return o.toDataURL("image/jpeg", .86);
+}
+async function makeCut(src, box) {
+  const im = await loadImg(src), {mask, rough} = segment(im, box);
+  const img = composeCard(im, mask);
+  return img ? {img, mask: mask.toDataURL("image/png"), rough} : null;
+}
+async function locate(src) {
+  try {
+    const r = await ask({system: "You locate clothing in photos for a closet app. Ignore any person completely.",
+      content: [img64(src), {type: "text", text: "Give a tight bounding box around the clothing item (both shoes if it's a pair)."}],
+      schema: LOCATE_SCHEMA, effort: "low", maxTokens: 2000});
+    return r?.box || null;
+  } catch (e) { return null; }
+}
+const cutCache = new Map();
+function cutFor(it) {
+  const key = it.id + ":" + (it.mask || "").length + ":" + (it.src || it.img || "").length;
+  if (!cutCache.has(key)) cutCache.set(key, (async () => {
+    const im = await loadImg(it.src || it.img);
+    const cut = it.mask ? cutCanvas(im, await loadImg(it.mask)) : {c: (() => { const [w, h] = dimsOf(im), c = mk(w, h); c.getContext("2d").drawImage(im, 0, 0); return c; })()};
+    if (!cut) throw new Error("empty");
+    return {url: cut.c.toDataURL("image/png"), ar: cut.c.height / cut.c.width};
+  })());
+  return cutCache.get(key);
+}
+
 /* ================= navigation ================= */
 function show(v) {
   document.querySelectorAll(".view").forEach(s => s.classList.toggle("on", s.id === "v-" + v));
   document.querySelectorAll("nav button").forEach(b => b.dataset.v === v ? b.setAttribute("aria-current", "page") : b.removeAttribute("aria-current"));
   window.scrollTo(0, 0);
+  if (v === "try") { renderTry(); ensureBody(); }
 }
 document.querySelectorAll("nav button").forEach(b => b.addEventListener("click", () => show(b.dataset.v)));
 
@@ -221,16 +398,23 @@ function renderCats() {
   $("#cats").innerHTML = [["all", `All ${S.items.length}`], ...CATS.filter(c => c !== "other" || counts[c]).map(c => [c, `${CAT_LABEL[c]} ${counts[c] || 0}`])]
     .map(([k, l]) => `<button class="chip" data-c="${k}" aria-pressed="${S.cat === k}">${esc(l)}</button>`).join("");
 }
+const needsCut = () => S.items.filter(i => !i.tagging && !i.mask && !i.noCut && !cleaning.has(i.id));
 function renderCloset() {
   renderCats();
   const list = S.items.filter(i => S.cat === "all" || i.category === S.cat);
-  $("#closet").innerHTML = list.length ? list.map(i =>
-    `<button class="item${i.tagging ? " busy" : ""}" data-id="${esc(i.id)}"><img src="${esc(i.img)}" alt="${esc(i.name)}"><span>${esc(i.tagging ? "Tagging…" : i.name)}</span></button>`).join("")
+  $("#closet").innerHTML = list.length ? list.map(i => {
+    const busy = i.tagging || cleaning.has(i.id);
+    return `<button class="item${busy ? " busy" : ""}" data-id="${esc(i.id)}"><img src="${esc(i.img)}" alt="${esc(i.name)}"><span>${esc(i.tagging ? "Cutting out…" : cleaning.has(i.id) ? "Cleaning up…" : i.name)}</span></button>`;
+  }).join("")
     : `<div class="empty" style="grid-column:1/-1">${S.cat === "all" ? "Your closet is empty." : `No ${esc(CAT_LABEL[S.cat].toLowerCase())} yet.`} Tap <b>+ Add clothes</b> — on iPhone you can shoot straight from the camera.</div>`;
-  const n = S.items.length;
+  const n = S.items.length, todo = needsCut().length;
   $("#bigCount").textContent = n;
   $("#count").textContent = `${n} piece${n === 1 ? "" : "s"}`;
+  $("#clean").hidden = !todo || cleaning.size > 0;
+  $("#clean").textContent = `Clean up ${todo} photo${todo === 1 ? "" : "s"}`;
+  renderRack();
 }
+const putItem = i => { const {tagging, ...body} = i; return dbPut("items", body); };
 $("#cats").addEventListener("click", e => { const b = e.target.closest("[data-c]"); if (b) { S.cat = b.dataset.c; renderCloset(); } });
 
 async function tagItem(img) {
@@ -243,42 +427,118 @@ async function tagItem(img) {
 $("#add").addEventListener("change", async e => {
   const files = [...e.target.files]; e.target.value = "";
   if (!files.length) return;
-  let warned = "";
+  let warned = "", rough = 0;
   for (let n = 0; n < files.length; n++) {
-    $("#cstatus").textContent = `Adding ${n + 1} of ${files.length}…`;
+    $("#cstatus").textContent = `Cutting out ${n + 1} of ${files.length}…`;
     try {
-      const img = await shrink(files[n], 520, 0.72);
-      const item = {id: newId("i"), img, name: "New piece", category: "other", color: "", added: Date.now(), tagging: true};
+      const src = await shrink(files[n], 640, 0.74);
+      const item = {id: newId("i"), img: src, src, name: "New piece", category: "other", color: "", added: Date.now(), tagging: true};
       S.items.unshift(item); renderCloset();
-      try { const t = await tagItem(img); Object.assign(item, t, {category: normCat(t.category)}); }
+      try { const t = await tagItem(src); Object.assign(item, t, {category: normCat(t.category)}); }
       catch (err) { warned = aiError(err); }
+      const cut = await makeCut(src, item.box).catch(() => null);
+      if (cut) { if (cut.rough) rough++; Object.assign(item, {img: cut.img, mask: cut.mask}); }
       item.tagging = false;
-      const {tagging, ...body} = item; await dbPut("items", body);
+      await putItem(item);
       renderCloset();
     } catch (err) { $("#cstatus").textContent = err.message || "Couldn't save that photo."; }
   }
-  $("#cstatus").textContent = warned ? `Added ${files.length}, but not tagged: ${warned}` : `Added ${files.length} — tap any piece to fix its tags.`;
+  $("#cstatus").textContent = warned ? `Added ${files.length}, but not tagged: ${warned}`
+    : `Added ${files.length}.` + (rough ? ` ${rough} had a busy background — tap to touch up the cut-out.` : " Tap any piece to fix its tags or touch up the cut-out.");
+});
+$("#clean").addEventListener("click", async () => {
+  const todo = needsCut(); if (!todo.length) return;
+  todo.forEach(i => cleaning.add(i.id)); renderCloset();
+  let done = 0;
+  for (const i of todo) {
+    $("#cstatus").textContent = `Cleaning up ${++done} of ${todo.length}…`;
+    try {
+      const src = i.src || i.img, box = i.box || (getKey() ? await locate(src) : null), cut = await makeCut(src, box);
+      if (cut) { Object.assign(i, {src, img: cut.img, mask: cut.mask}, box ? {box} : {}); await putItem(i); }
+    } catch (e) {}
+    cleaning.delete(i.id); renderCloset();
+  }
+  $("#cstatus").textContent = "Done — every piece is on a clean card. Tap one to touch it up.";
 });
 
 $("#sCat").innerHTML = CATS.map(c => `<option value="${c}">${CAT_LABEL[c]}</option>`).join("");
-$("#closet").addEventListener("click", e => {
+/* edit sheet with cut-out touch-up brush */
+const ED = {im: null, mask: null, mode: "erase", dirty: false, keepOrig: false, drawing: false, last: null, tmp: null, raf: 0};
+const can = $("#sCan");
+function drawEdit() {
+  ED.raf = 0; if (!ED.im) return;
+  const [w, h] = dimsOf(ED.im);
+  if (can.width !== w || can.height !== h) { can.width = w; can.height = h; ED.tmp = mk(w, h); }
+  const x = can.getContext("2d"), t = ED.tmp.getContext("2d");
+  x.globalAlpha = 1; x.fillStyle = "#fff"; x.fillRect(0, 0, w, h);
+  x.globalAlpha = .22; x.drawImage(ED.im, 0, 0); x.globalAlpha = 1;
+  t.globalCompositeOperation = "source-over"; t.clearRect(0, 0, w, h); t.drawImage(ED.mask, 0, 0, w, h);
+  t.globalCompositeOperation = "source-in"; t.drawImage(ED.im, 0, 0);
+  x.drawImage(ED.tmp, 0, 0);
+}
+const fullMask = im => { const [w, h] = dimsOf(im), k = Math.min(1, 300 / Math.max(w, h)), c = mk(Math.round(w * k), Math.round(h * k)), x = c.getContext("2d"); x.fillStyle = "#000"; x.fillRect(0, 0, c.width, c.height); return c; };
+function setMode(m) { ED.mode = m; $("#bErase").setAttribute("aria-pressed", m === "erase"); $("#bRestore").setAttribute("aria-pressed", m === "restore"); }
+$("#closet").addEventListener("click", async e => {
   const b = e.target.closest("[data-id]"); if (!b) return;
-  const i = S.items.find(x => x.id === b.dataset.id); if (!i) return;
-  S.editId = i.id; $("#sImg").src = i.img; $("#sName").value = i.name || ""; $("#sCat").value = i.category; $("#sColor").value = i.color || "";
-  $("#sDel").textContent = "Delete"; $("#sheet").classList.add("on");
+  const i = S.items.find(x => x.id === b.dataset.id); if (!i || i.tagging || cleaning.has(i.id)) return;
+  S.editId = i.id; $("#sName").value = i.name || ""; $("#sCat").value = i.category; $("#sColor").value = i.color || "";
+  $("#sDel").textContent = "Delete"; $("#sMsg").textContent = i.mask ? "Brush over leftover background to erase it, or over the piece to bring it back." : "Tap Auto cut again to remove the background.";
+  Object.assign(ED, {dirty: false, keepOrig: false, im: null}); setMode("erase");
+  $("#sheet").classList.add("on");
+  try {
+    const im = await loadImg(i.src || i.img), mask = i.mask ? await loadImg(i.mask) : null;
+    if (S.editId !== i.id) return;
+    ED.im = im;
+    if (mask) { ED.mask = mk(mask.naturalWidth, mask.naturalHeight); ED.mask.getContext("2d").drawImage(mask, 0, 0); } else ED.mask = fullMask(im);
+    drawEdit();
+  } catch (err) { $("#sMsg").textContent = err.message; }
 });
-const closeSheet = () => { $("#sheet").classList.remove("on"); S.editId = null; };
+const pt = e => { const r = can.getBoundingClientRect(); return [(e.clientX - r.left) / r.width * ED.mask.width, (e.clientY - r.top) / r.height * ED.mask.height]; };
+function stroke(a, b) {
+  const x = ED.mask.getContext("2d");
+  x.globalCompositeOperation = ED.mode === "erase" ? "destination-out" : "source-over";
+  x.strokeStyle = "#000"; x.lineCap = "round"; x.lineJoin = "round"; x.lineWidth = Math.max(ED.mask.width, ED.mask.height) * .06;
+  x.beginPath(); x.moveTo(a[0], a[1]); x.lineTo(b[0] + .01, b[1]); x.stroke();
+  ED.dirty = true; ED.keepOrig = false;
+  if (!ED.raf) ED.raf = requestAnimationFrame(drawEdit);
+}
+can.addEventListener("pointerdown", e => { if (!ED.im) return; e.preventDefault(); can.setPointerCapture(e.pointerId); ED.drawing = true; ED.last = pt(e); stroke(ED.last, ED.last); });
+can.addEventListener("pointermove", e => { if (!ED.drawing) return; const p = pt(e); stroke(ED.last, p); ED.last = p; });
+["pointerup", "pointercancel"].forEach(t => can.addEventListener(t, () => { ED.drawing = false; }));
+$("#bErase").addEventListener("click", () => setMode("erase"));
+$("#bRestore").addEventListener("click", () => setMode("restore"));
+$("#bRecut").addEventListener("click", async () => {
+  const i = S.items.find(x => x.id === S.editId); if (!i || !ED.im) return;
+  const b = $("#bRecut"); b.disabled = true; $("#sMsg").textContent = "Finding the piece…";
+  const box = i.box || (getKey() ? await locate(i.src || i.img) : null);
+  if (box) i.box = box;
+  const {mask, rough} = segment(ED.im, box);
+  ED.mask = mask; ED.dirty = true; ED.keepOrig = false; drawEdit(); b.disabled = false;
+  $("#sMsg").textContent = rough ? "Busy background — brush away what's left, then Save." : "Cut out. Brush to touch up, then Save.";
+});
+$("#bOrig").addEventListener("click", () => {
+  if (!ED.im) return; ED.mask = fullMask(ED.im); ED.dirty = true; ED.keepOrig = true; drawEdit();
+  $("#sMsg").textContent = "Keeping the original photo. Save to confirm.";
+});
+const closeSheet = () => { $("#sheet").classList.remove("on"); S.editId = null; ED.im = null; };
 $("#sCancel").addEventListener("click", closeSheet);
 $("#sheet").addEventListener("click", e => { if (e.target.id === "sheet") closeSheet(); });
 $("#sSave").addEventListener("click", async () => {
   const i = S.items.find(x => x.id === S.editId); if (!i) return closeSheet();
   Object.assign(i, {name: $("#sName").value.trim() || "Piece", category: $("#sCat").value, color: $("#sColor").value.trim()});
-  closeSheet(); renderCloset(); await dbPut("items", i);
+  if (ED.dirty && ED.im) {
+    const src = i.src || i.img;
+    if (ED.keepOrig) Object.assign(i, {src, img: src, mask: "", noCut: true});
+    else { const img = composeCard(ED.im, ED.mask); if (img) Object.assign(i, {src, img, mask: ED.mask.toDataURL("image/png"), noCut: false}); }
+  }
+  closeSheet(); renderCloset(); await putItem(i);
+  if (Object.values(S.try.sel).includes(i.id)) renderStage();
 });
 $("#sDel").addEventListener("click", async () => {
   if ($("#sDel").textContent === "Delete") { $("#sDel").textContent = "Tap again to delete"; return; }
   const id = S.editId; closeSheet();
   S.items = S.items.filter(x => x.id !== id); renderCloset();
+  for (const c in S.try.sel) if (S.try.sel[c] === id) { delete S.try.sel[c]; renderStage(); }
   await dbDel("items", id);
 });
 
@@ -289,13 +549,14 @@ function renderMe() {
   $("#kstatus").textContent = getKey() ? "Key saved on this phone." : "No key yet.";
   $("#gstatus").textContent = getGKey() ? `Key saved on this phone (${getGModel()}).` : "No key yet.";
 }
-async function saveProfile() {
-  try { await kvSet("profile", {photo: S.profile.photo, style: S.profile.style}); $("#mstatus").textContent = "Saved."; }
-  catch (e) { $("#mstatus").textContent = "Couldn't save."; }
+async function saveProfile(quiet) {
+  const {photo = "", style = "", body = null, bodyKey = ""} = S.profile;
+  try { await kvSet("profile", {photo, style, body, bodyKey}); if (!quiet) $("#mstatus").textContent = "Saved."; }
+  catch (e) { if (!quiet) $("#mstatus").textContent = "Couldn't save."; }
 }
 $("#refIn").addEventListener("change", async e => {
   const f = e.target.files[0]; e.target.value = ""; if (!f) return;
-  try { S.profile.photo = await shrink(f, 900, 0.78); renderMe(); await saveProfile(); }
+  try { S.profile.photo = await shrink(f, 900, 0.78); S.profile.body = null; S.profile.bodyKey = ""; renderMe(); await saveProfile(); }
   catch (err) { $("#mstatus").textContent = err.message; }
 });
 $("#saveMe").addEventListener("click", () => { S.profile.style = $("#style").value.trim(); saveProfile(); });
@@ -349,6 +610,210 @@ $("#importIn").addEventListener("change", async e => {
   } catch (err) { st.textContent = "That file isn't a Fit Check backup."; }
 });
 
+/* ================= try on ================= */
+// drawn first → last (later pieces sit on top)
+const LAYERS = ["pants", "shorts", "shoes", "tshirt", "buttonup", "belt", "tie", "quarterzip", "outerwear", "other"];
+const DEF_BODY = {neck: [500, 185], shoulderL: [333, 232], shoulderR: [667, 232], waist: [500, 450], hipL: [362, 510], hipR: [638, 510], ankle: [500, 905], feet: 945};
+const MANNEQUIN = `<svg class="base" viewBox="0 0 600 1000" preserveAspectRatio="none" aria-label="Stand-in figure — add your photo in Me"><rect width="600" height="1000" fill="#1d1d20"/>
+  <circle cx="300" cy="105" r="58" fill="#34343a"/><path fill="#34343a" d="M264 160h72l4 36q58 8 66 40l26 236q2 20-14 22l-18-190h-10l-6 180q8 50 2 90l-18 335 16 36h-66l-4-36-12-325h-12l-12 325-4 36h-66l16-36-18-335q-6-40 2-90l-6-180h-10l-18 190q-16-2-14-22l26-236q8-32 66-40z"/></svg>`;
+const bodyKey = p => p ? p.length + ":" + p.slice(-32) : "";
+function cleanBody(r) {
+  if (!r || typeof r !== "object") return null;
+  const b = {}, pt2 = v => Array.isArray(v) && v.length === 2 && v.every(n => isFinite(+n)) ? v.map(n => Math.max(0, Math.min(1000, +n))) : null;
+  for (const k of ["neck", "shoulderL", "shoulderR", "waist", "hipL", "hipR", "ankle"]) b[k] = pt2(r[k]) || DEF_BODY[k];
+  b.feet = isFinite(+r.feet) ? Math.max(0, Math.min(1000, +r.feet)) : Math.min(1000, b.ankle[1] + 40);
+  return b;
+}
+let bodyBusy = false;
+async function ensureBody() {
+  const p = S.profile.photo;
+  if (!p || !getKey() || bodyBusy || (S.profile.body && S.profile.bodyKey === bodyKey(p))) return;
+  bodyBusy = true; const st = $("#tstatus"); st.className = "status"; st.textContent = "Lining up your shoulders, waist and feet…";
+  try {
+    const r = await ask({system: "You locate body landmarks in a person's reference photo for a virtual try-on tool. Locate body points ONLY. Do not look at, describe or comment on the face, skin, hair or appearance. L and R mean the left and right side of the IMAGE.",
+      content: [img64(p), {type: "text", text: "Locate the body landmarks."}], schema: BODY_SCHEMA, effort: "low", maxTokens: 3000});
+    const b = cleanBody(r);
+    if (b && S.profile.photo === p) {
+      S.profile.body = b; S.profile.bodyKey = bodyKey(p); saveProfile(true); renderStage();
+      st.textContent = r.fullBody === false ? "Tip: a head-to-shoes photo lines pieces up best." : "";
+    }
+  } catch (e) { st.textContent = "Couldn't map your photo — pieces use standard placement. Drag to adjust."; }
+  bodyBusy = false;
+}
+function place(cat, ar, B, Sw, Sh) {
+  const P = k => [B[k][0] / 1000 * Sw, B[k][1] / 1000 * Sh];
+  const [, ny] = P("neck"), sL = P("shoulderL"), sR = P("shoulderR"), [wx, wy] = P("waist"), hL = P("hipL"), hR = P("hipR"), [ax, ay] = P("ankle"), fy = B.feet / 1000 * Sh;
+  const span = Math.max(Math.abs(sR[0] - sL[0]), .12 * Sw), hip = Math.max(Math.abs(hR[0] - hL[0]), .1 * Sw), mx = (sL[0] + sR[0]) / 2;
+  let w, cx = mx, top;
+  if (cat === "tshirt" || cat === "buttonup") { w = span * 1.7; top = ny - w * ar * .03; }
+  else if (cat === "quarterzip") { w = span * 1.8; top = ny - w * ar * .04; }
+  else if (cat === "outerwear") { w = span * 1.95; top = ny - w * ar * .05; }
+  else if (cat === "pants" || cat === "shorts") { const leg = Math.max(ay - wy, .2 * Sh); w = ar > 1.5 ? leg * 1.04 / ar : hip * 1.5; cx = wx; top = wy - w * ar * .02; }
+  else if (cat === "shoes") { w = hip * 1.35; cx = ax; top = fy - w * ar * .9; }
+  else if (cat === "tie") { w = span * .22; top = ny; }
+  else if (cat === "belt") { w = hip * 1.15; cx = wx; top = wy - w * ar / 2; }
+  else { w = span * .5; cx = Math.max(sL[0], sR[0]) + span * .1; top = (wy + hR[1]) / 2; }
+  return {cx, top, w, ar};
+}
+const selected = () => LAYERS.map(c => S.items.find(i => i.id === S.try.sel[c])).filter(Boolean);
+function renderTry() { renderRack(); renderWearing(); renderStage(); }
+function renderRack() {
+  const counts = {}; S.items.forEach(i => { if (!i.tagging) counts[i.category] = (counts[i.category] || 0) + 1; });
+  const cats = CATS.filter(c => counts[c]);
+  if (cats.length && !cats.includes(S.try.cat)) S.try.cat = cats[0];
+  $("#tcats").innerHTML = cats.map(c => `<button class="chip" data-tc="${c}" aria-pressed="${S.try.cat === c}">${esc(CAT_LABEL[c])} ${counts[c]}</button>`).join("");
+  const list = S.items.filter(i => !i.tagging && i.category === S.try.cat);
+  $("#rack").innerHTML = list.length ? list.map(i => `<button class="pick" data-pick="${esc(i.id)}" aria-pressed="${S.try.sel[i.category] === i.id}" aria-label="${esc(i.name)}"><img src="${esc(i.img)}" alt=""></button>`).join("")
+    : `<div class="empty" style="width:min(100vw - 40px,320px)">Add clothes in Closet to start trying things on.</div>`;
+}
+function renderWearing() {
+  const on = selected();
+  $("#wearing").innerHTML = on.length ? on.map(i => `<button class="ghost" data-off="${esc(i.id)}" aria-label="Take off ${esc(i.name)}">${esc(i.name)} ✕</button>`).join("") : `<span class="note">Nothing yet — tap a piece above.</span>`;
+  $("#tcount").textContent = on.length ? `${on.length} piece${on.length === 1 ? "" : "s"} on` : "Nothing on";
+}
+function toggleWear(id) {
+  const it = S.items.find(i => i.id === id); if (!it) return;
+  const c = it.category;
+  if (S.try.sel[c] === id) { delete S.try.sel[c]; if (S.try.active === id) S.try.active = null; }
+  else {
+    S.try.sel[c] = id; S.try.active = id;
+    if (c === "pants") delete S.try.sel.shorts;
+    if (c === "shorts") delete S.try.sel.pants;
+  }
+  S.pick = null; S.try.ai = null; $("#verdict").innerHTML = "";
+  renderRack(); renderWearing(); renderStage();
+}
+$("#tcats").addEventListener("click", e => { const b = e.target.closest("[data-tc]"); if (b) { S.try.cat = b.dataset.tc; renderRack(); } });
+$("#rack").addEventListener("click", e => { const b = e.target.closest("[data-pick]"); if (b) toggleWear(b.dataset.pick); });
+$("#wearing").addEventListener("click", e => { const b = e.target.closest("[data-off]"); if (b) toggleWear(b.dataset.off); });
+$("#tclear").addEventListener("click", () => { S.try.sel = {}; S.try.active = null; S.pick = null; S.try.ai = null; $("#verdict").innerHTML = ""; $("#tstatus").textContent = ""; renderTry(); });
+
+let stageTok = 0;
+async function renderStage() {
+  const tok = ++stageTok, st = $("#stage"), photo = S.profile.photo;
+  const busy = S.try.aiBusy ? `<div class="tbusy"><span><i class="spin"></i>Dressing you…</span></div>` : "";
+  renderAiBtns();
+  if (S.try.ai && S.try.showAi) {
+    const im = await loadImg(S.try.ai).catch(() => null);
+    if (tok !== stageTok) return;
+    if (im) {
+      const [w, h] = dimsOf(im);
+      st.style.aspectRatio = `${w} / ${h}`; st.style.width = `min(100%, calc(72vh * ${(w / h).toFixed(4)}))`;
+      st.innerHTML = `<img class="base" src="${esc(S.try.ai)}" alt="You wearing this outfit">` + busy;
+      S.try.base = {}; renderAdj(); return;
+    }
+  }
+  let Sw = 600, Sh = 1000, base = MANNEQUIN;
+  if (photo) {
+    const im = await loadImg(photo).catch(() => null);
+    if (im) { [Sw, Sh] = dimsOf(im); base = `<img class="base" src="${esc(photo)}" alt="You">`; }
+  }
+  const B = photo && S.profile.body ? S.profile.body : DEF_BODY;
+  const on = selected(), cuts = await Promise.all(on.map(i => cutFor(i).catch(() => null)));
+  if (tok !== stageTok) return;
+  S.try.dims = {Sw, Sh}; S.try.base = {};
+  st.style.aspectRatio = `${Sw} / ${Sh}`;
+  st.style.width = `min(100%, calc(72vh * ${(Sw / Sh).toFixed(4)}))`;
+  st.innerHTML = base + on.map((it, k) => {
+    if (!cuts[k]) return "";
+    S.try.base[it.id] = place(it.category, cuts[k].ar, B, Sw, Sh);
+    return `<img class="layer" data-lid="${esc(it.id)}" src="${esc(cuts[k].url)}" alt="${esc(it.name)}" draggable="false">`;
+  }).join("") + busy;
+  positionLayers(); renderAdj();
+}
+function positionLayers() {
+  const {Sw, Sh} = S.try.dims;
+  $("#stage").querySelectorAll(".layer").forEach(el => {
+    const b = S.try.base[el.dataset.lid], a = S.try.adj[el.dataset.lid] || {dx: 0, dy: 0, s: 1}; if (!b) return;
+    const w = b.w * a.s, hh = w * b.ar, cy = b.top + b.w * b.ar / 2 + a.dy * Sh, cx = b.cx + a.dx * Sw;
+    el.style.left = (cx - w / 2) / Sw * 100 + "%"; el.style.top = (cy - hh / 2) / Sh * 100 + "%"; el.style.width = w / Sw * 100 + "%";
+    el.classList.toggle("on", S.try.active === el.dataset.lid);
+  });
+}
+function renderAdj() {
+  const it = S.items.find(i => i.id === S.try.active && S.try.base[i.id]);
+  $("#adj").hidden = !it; if (!it) return;
+  $("#adjName").textContent = it.name;
+  $("#size").value = Math.round((S.try.adj[it.id]?.s || 1) * 100);
+}
+const adjOf = id => S.try.adj[id] || (S.try.adj[id] = {dx: 0, dy: 0, s: 1});
+let drag = null;
+$("#stage").addEventListener("pointerdown", e => {
+  const el = e.target.closest(".layer");
+  if (!el) { if (S.try.active) { S.try.active = null; positionLayers(); renderAdj(); } return; }
+  e.preventDefault(); el.setPointerCapture(e.pointerId);
+  const a = adjOf(el.dataset.lid); S.try.active = el.dataset.lid;
+  drag = {id: el.dataset.lid, x: e.clientX, y: e.clientY, dx: a.dx, dy: a.dy, rect: $("#stage").getBoundingClientRect()};
+  positionLayers(); renderAdj();
+});
+$("#stage").addEventListener("pointermove", e => {
+  if (!drag) return; const a = adjOf(drag.id);
+  a.dx = drag.dx + (e.clientX - drag.x) / drag.rect.width; a.dy = drag.dy + (e.clientY - drag.y) / drag.rect.height;
+  positionLayers();
+});
+["pointerup", "pointercancel"].forEach(t => $("#stage").addEventListener(t, () => { drag = null; }));
+$("#size").addEventListener("input", () => { if (!S.try.active) return; adjOf(S.try.active).s = +$("#size").value / 100; positionLayers(); });
+$("#adjReset").addEventListener("click", () => { if (S.try.active) { delete S.try.adj[S.try.active]; positionLayers(); renderAdj(); } });
+
+function renderAiBtns() {
+  const b = $("#tryme"), f = $("#tflip");
+  b.disabled = S.try.aiBusy;
+  b.innerHTML = S.try.aiBusy ? `<span class="spin"></span><span>Dressing you…</span>` : `${SPARK}<span>${S.try.ai ? "Redo try-on" : "Try it on me"}</span>`;
+  f.hidden = !S.try.ai || S.try.aiBusy;
+  f.textContent = S.try.showAi ? "Show quick preview" : "Show try-on";
+}
+$("#tryme").addEventListener("click", async () => {
+  const st = $("#tstatus"); st.className = "status";
+  const on = selected();
+  if (on.length < 2) { st.className = "status err"; st.textContent = "Put on at least two pieces first."; return; }
+  const sig = on.map(i => i.id).join(",");
+  S.try.aiBusy = true; st.textContent = "Making a realistic picture — this takes about 20 seconds."; renderStage();
+  try {
+    const img = await tryOn({itemIds: on.map(i => i.id), tip: S.pick?.tip || ""});
+    if (selected().map(i => i.id).join(",") === sig) {
+      S.try.ai = img; S.try.showAi = true; st.textContent = "";
+      if (S.pick) { S.pick.tryon = img; $("#verdict").innerHTML = lookCard(S.pick, 0, false, true); fillRings($("#verdict")); }
+    }
+  } catch (e) { st.className = "status err"; st.textContent = tryError(e); }
+  S.try.aiBusy = false; renderStage();
+});
+$("#tflip").addEventListener("click", () => { S.try.showAi = !S.try.showAi; renderStage(); });
+const newPick = extra => ({id: newId("l"), title: "My pick", why: "", tip: "", occasion: "Your pick", score: 0, palette: [], itemIds: selected().map(i => i.id), ...(S.try.ai ? {tryon: S.try.ai} : {}), ...extra});
+$("#rate").addEventListener("click", async () => {
+  const st = $("#tstatus"); st.className = "status";
+  const on = selected();
+  if (on.length < 2) { st.className = "status err"; st.textContent = "Put on at least two pieces first."; return; }
+  if (!getKey()) { st.className = "status err"; st.textContent = "Add your Claude API key in the Me tab first."; return; }
+  const btn = $("#rate"); btn.disabled = true; btn.innerHTML = `<span class="spin"></span><span>Judging…</span>`;
+  const f = (v, d = "?") => v || d;
+  const others = S.items.filter(i => !i.tagging && !on.includes(i)).map(i => `${i.name} (${CAT_LABEL[i.category] || i.category})`).join("; ");
+  const content = [];
+  on.forEach((i, k) => content.push({type: "text", text: `Piece ${k + 1}: ${i.name} | ${CAT_LABEL[i.category] || i.category} | colour: ${f(i.color)} | pattern: ${f(i.pattern)} | fabric: ${f(i.material)} | fit: ${f(i.fit)} | formality: ${f(i.formality)}/5`}, img64(i.img)));
+  content.push({type: "text", text: `Their style: ${S.profile.style || "not given"}\nOther pieces they own: ${others || "none"}\n\nJudge this outfit.`});
+  try {
+    const r = await ask({system: "You are an elite personal stylist judging an outfit the person put together themselves from their own closet. Judge colour story, proportion, formality match and texture. Be honest and specific; talk only about the clothes.",
+      content, schema: RATE_SCHEMA, effort: "medium", maxTokens: 8000});
+    S.pick = newPick({title: String(r.title || "My pick"), why: String(r.why || ""), tip: String(r.tip || ""),
+      score: Math.max(0, Math.min(10, Math.round(+r.score || 0))), palette: (r.palette || []).map(String).filter(c => HEX.test(c)).slice(0, 4)});
+    $("#verdict").innerHTML = lookCard(S.pick, 0, true, true); fillRings($("#verdict")); st.textContent = "";
+  } catch (e) { st.className = "status err"; st.textContent = aiError(e); }
+  btn.disabled = false; btn.textContent = "Rate this fit";
+});
+$("#tsave").addEventListener("click", async () => {
+  const st = $("#tstatus"); st.className = "status";
+  if (selected().length < 2) { st.className = "status err"; st.textContent = "Put on at least two pieces first."; return; }
+  if (!S.pick) S.pick = newPick();
+  if (S.try.ai) S.pick.tryon = S.try.ai;
+  await setHeart(S.pick.id, true);
+  st.textContent = "Saved to your looks.";
+});
+function tryLook(id) {
+  const l = S.looks.find(x => x.id === id) || S.saved.find(x => x.id === id); if (!l) return;
+  S.try.sel = {}; S.try.adj = {}; S.try.active = null; S.pick = null; S.try.ai = null; $("#verdict").innerHTML = "";
+  (l.itemIds || []).map(i => S.items.find(x => x.id === i)).filter(Boolean).forEach(i => { if (!S.try.sel[i.category]) S.try.sel[i.category] = i.id; });
+  show("try");
+}
+
 /* ================= outfits & saved ================= */
 $("#occ").innerHTML = OCCASIONS.map(o => `<button class="chip" data-o="${esc(o)}" aria-pressed="${o === S.occ}">${esc(o)}</button>`).join("");
 $("#occ").addEventListener("click", e => {
@@ -362,7 +827,7 @@ function ring(score) {
   return `<div class="ring" aria-label="Style score ${s} out of 10"><svg viewBox="0 0 56 56"><circle class="tr" cx="28" cy="28" r="23"/>
     <circle class="val" cx="28" cy="28" r="23" stroke-dasharray="${C}" stroke-dashoffset="${C}" data-off="${C * (1 - s / 10)}"/></svg><b>${s}</b></div>`;
 }
-function lookCard(l, i, animate) {
+function lookCard(l, i, animate, inTry) {
   const pieces = (l.itemIds || []).map(id => S.items.find(x => x.id === id)).filter(Boolean)
     .sort((a, b) => ORDER.indexOf(a.category) - ORDER.indexOf(b.category));
   const on = isSaved(l.id);
@@ -380,8 +845,8 @@ function lookCard(l, i, animate) {
       ${pal.length ? `<div class="pal">${pal.map(c => `<i style="background:${c}" title="${c}"></i>`).join("")}</div>` : ""}</div>${ring(l.score)}</div>
       <p>${esc(l.why)}</p>${l.tip ? `<p class="tip">Tip: ${esc(l.tip)}</p>` : ""}
       <div class="pieces">${pieces.length ? pieces.map(p => `<span>${esc(p.name)}</span>`).join("") : `<span>These pieces were removed from your closet</span>`}</div>
-      ${pieces.length ? `<div class="row tryrow"><button class="ghost" data-try="${esc(l.id)}"${busy ? " disabled" : ""}>${busy ? `<span class="spin"></span>Trying it on…` : l.tryon ? "Redo try-on" : `${SPARK}Try it on me`}</button>
-      ${l.tryon && !busy ? `<button class="ghost" data-flip="${esc(l.id)}">${showTry ? "Show original" : "Show try-on"}</button>` : ""}</div>` : ""}
+      ${pieces.length && !inTry ? `<div class="row tryrow"><button class="ghost" data-try="${esc(l.id)}"${busy ? " disabled" : ""}>${busy ? `<span class="spin"></span>Trying it on…` : l.tryon ? "Redo try-on" : `${SPARK}Try it on me`}</button>
+      ${l.tryon && !busy ? `<button class="ghost" data-flip="${esc(l.id)}">${showTry ? "Show original" : "Show try-on"}</button>` : ""}<button class="ghost" data-swap="${esc(l.id)}">Swap pieces</button></div>` : ""}
       <p class="note tryst" data-tryst="${esc(l.id)}" role="status">${esc(l.tryErr || "")}</p></div></article>`;
 }
 function fillRings(root) {
@@ -426,7 +891,7 @@ function syncHearts() {
 async function setHeart(id, want) {
   const was = isSaved(id);
   if (want === was) return;
-  const look = S.looks.find(l => l.id === id) || S.saved.find(l => l.id === id);
+  const look = S.looks.find(l => l.id === id) || S.saved.find(l => l.id === id) || (S.pick?.id === id ? S.pick : null);
   if (!look) return;
   if (was) S.saved = S.saved.filter(s => s.id !== id);
   else S.saved.unshift({...look, tryErr: undefined, saved: Date.now()});
@@ -479,6 +944,8 @@ document.addEventListener("click", e => {
     const inp = view.querySelector(`[data-rename="${CSS.escape(S.renaming)}"] input`); inp?.focus(); inp?.select(); return;
   }
   if (e.target.closest("[data-rename]")) return;
+  const sw = e.target.closest("[data-swap]");
+  if (sw) { tryLook(sw.dataset.swap); return; }
   const tb = e.target.closest("[data-try]");
   if (tb) { runTryOn(tb.dataset.try); return; }
   const fb = e.target.closest("[data-flip]");
@@ -577,4 +1044,5 @@ async function load() {
   try { navigator.storage?.persist?.(); } catch (e) {}
   try { await load(); } catch (e) { $("#cstatus").textContent = "This browser can't store your closet."; }
   show(!getKey() || !S.profile.photo ? "me" : S.items.length < 2 ? "closet" : "outfits");
+  if (needsCut().length) $("#cstatus").textContent = "New: tap Clean up to put your existing pieces on white cards.";
 })();

@@ -156,7 +156,7 @@ async function tryOn(look) {
   return shrink(blob, 1100, 0.85);
 }
 function tryError(e) {
-  if (e?.code === "nogkey") return "Add your Google AI Studio key in the Me tab to use try-on.";
+  if (e?.code === "nogkey") return "Add your Gemini key in the Me tab to use try-on.";
   if (e?.code === "nophoto") return "Add a photo of yourself in the Me tab first.";
   if (e?.code === "noimg") return `The image model didn't return a picture${e.reason ? ` (${String(e.reason).toLowerCase().replace(/_/g, " ")})` : ""}. Try again, or try a different photo of yourself.`;
   if (e?.status === 401 || e?.status === 403 || (e?.status === 400 && /api key|credential|token|authenticat/i.test(e.message))) return `Google didn't accept that key (${e.message}). Check it in the Me tab.`;
@@ -557,7 +557,7 @@ $("#go").addEventListener("click", async () => {
 async function autoTryOn(ids) {
   if (!ids.length) return;
   if (!getGKey() || !S.profile.photo) {
-    $("#ostatus").textContent += getGKey() ? " Add a photo of yourself in Me to see these on you." : " Add a Google key in Me to see these on you.";
+    $("#ostatus").textContent += getGKey() ? " Add a photo of yourself in Me to see these on you." : " Add your Gemini key in Me to see these on you.";
     return;
   }
   const queue = [...ids];

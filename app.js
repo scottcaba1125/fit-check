@@ -20,7 +20,7 @@ const $ = s => document.querySelector(s);
 const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const newId = p => p + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
 
-const S = {items: [], profile: {photo: "", style: ""}, saved: [], occ: "Everyday", cat: "all", looks: [], editId: null, trying: new Set(), orig: new Set()};
+const S = {items: [], profile: {photo: "", style: ""}, saved: [], occ: "Everyday", cat: "all", looks: [], editId: null, trying: new Set(), orig: new Set(), renaming: null};
 
 const hr = new Date().getHours();
 $("#hello").textContent = `What are we wearing ${hr < 12 ? "this morning" : hr < 17 ? "today" : "tonight"}?`;
@@ -90,13 +90,31 @@ const GEM = "https://generativelanguage.googleapis.com/v1beta";
 const IMG_MODELS = ["gemini-3.1-flash-image", "gemini-3-pro-image", "gemini-2.5-flash-image"];
 const getGKey = () => { try { return localStorage.getItem("fc_gkey") || ""; } catch (e) { return ""; } };
 const getGModel = () => { try { return localStorage.getItem("fc_gmodel") || IMG_MODELS[IMG_MODELS.length - 1]; } catch (e) { return IMG_MODELS[IMG_MODELS.length - 1]; } };
-async function gem(path, body) {
+// Older AI Studio keys start "AIza"; newer ones start "AQ.". Send the key as an API key first and,
+// if Google rejects that, as a bearer token; remember whichever way worked.
+const AUTHS = ["apikey", "bearer"];
+async function gemOnce(path, body, auth) {
+  const k = getGKey();
   const r = await fetch(`${GEM}/${path}`, {method: body ? "POST" : "GET",
-    headers: {"x-goog-api-key": getGKey(), ...(body ? {"content-type": "application/json"} : {})},
+    headers: {...(auth === "bearer" ? {authorization: `Bearer ${k}`} : {"x-goog-api-key": k}), ...(body ? {"content-type": "application/json"} : {})},
     body: body ? JSON.stringify(body) : undefined});
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw {code: "gem", status: r.status, message: j.error?.message || `HTTP ${r.status}`};
   return j;
+}
+async function gem(path, body) {
+  let saved = ""; try { saved = localStorage.getItem("fc_gauth") || ""; } catch (e) {}
+  const order = saved ? [saved, ...AUTHS.filter(a => a !== saved)] : AUTHS;
+  let first;
+  for (const a of order) {
+    try { const j = await gemOnce(path, body, a); try { localStorage.setItem("fc_gauth", a); } catch (e) {} return j; }
+    catch (e) {
+      first = first || e;
+      const authFail = e.status === 401 || e.status === 403 || (e.status === 400 && /api key|credential|token|authenticat/i.test(e.message));
+      if (!authFail) throw e;
+    }
+  }
+  throw first;
 }
 // pick the best image model this key can use
 async function pickImageModel() {
@@ -141,7 +159,7 @@ function tryError(e) {
   if (e?.code === "nogkey") return "Add your Google AI Studio key in the Me tab to use try-on.";
   if (e?.code === "nophoto") return "Add a photo of yourself in the Me tab first.";
   if (e?.code === "noimg") return `The image model didn't return a picture${e.reason ? ` (${String(e.reason).toLowerCase().replace(/_/g, " ")})` : ""}. Try again, or try a different photo of yourself.`;
-  if (e?.status === 400 && /api key/i.test(e.message)) return "That Google key isn't working. Check it in the Me tab.";
+  if (e?.status === 401 || e?.status === 403 || (e?.status === 400 && /api key|credential|token|authenticat/i.test(e.message))) return `Google didn't accept that key (${e.message}). Check it in the Me tab.`;
   if (e?.status === 429) return "Google says you've hit your limit. Wait a minute, or check billing on your AI Studio key.";
   if (e?.code === "gem") return `Try-on error: ${e.message}`;
   if (e instanceof TypeError) return "Couldn't reach Google. Check your internet connection.";
@@ -293,8 +311,8 @@ $("#saveKey").addEventListener("click", async () => {
 
 $("#saveGKey").addEventListener("click", async () => {
   const k = $("#gkey").value.trim(), st = $("#gstatus");
-  if (!k) { try { localStorage.removeItem("fc_gkey"); localStorage.removeItem("fc_gmodel"); } catch (e) {} st.textContent = "Key removed."; return; }
-  try { localStorage.setItem("fc_gkey", k); } catch (e) { st.textContent = "This browser won't store the key."; return; }
+  if (!k) { try { localStorage.removeItem("fc_gkey"); localStorage.removeItem("fc_gmodel"); localStorage.removeItem("fc_gauth"); } catch (e) {} st.textContent = "Key removed."; return; }
+  try { localStorage.setItem("fc_gkey", k); localStorage.removeItem("fc_gauth"); } catch (e) { st.textContent = "This browser won't store the key."; return; }
   $("#gkey").value = ""; st.textContent = "Checking…";
   try { st.textContent = `Try-on ready ✓ (${await pickImageModel()})`; }
   catch (e) { st.textContent = tryError(e); }
@@ -356,7 +374,9 @@ function lookCard(l, i, animate) {
   return `<article class="look glass${animate ? " rise" : ""}" style="--d:${i * 110}ms">
     <div class="board" data-board="${esc(l.id)}">${me}<div class="stack n${pieces.length}">${pieces.map(p => `<img src="${esc(p.img)}" alt="${esc(p.name)}">`).join("")}</div>
       <button class="heart" data-heart="${esc(l.id)}" aria-pressed="${on}" aria-label="${on ? "Remove from saved" : "Save this look"}">${HEART}</button></div>
-    <div class="txt"><div class="hd"><div>${l.occasion ? `<div class="occ">${esc(l.occasion)}</div>` : ""}<h3>${esc(l.title)}</h3>
+    <div class="txt"><div class="hd"><div>${l.occasion ? `<div class="occ">${esc(l.occasion)}</div>` : ""}${S.renaming === l.id
+      ? `<form class="rename" data-rename="${esc(l.id)}"><input name="t" value="${esc(S.renameVal ?? l.title)}" maxlength="60" aria-label="Look name" enterkeyhint="done"><button>Save</button></form>`
+      : `<h3>${esc(l.title)} <button class="pen" data-ren="${esc(l.id)}" aria-label="Rename this look"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16zM14 6l4 4"/></svg></button></h3>`}
       ${pal.length ? `<div class="pal">${pal.map(c => `<i style="background:${c}" title="${c}"></i>`).join("")}</div>` : ""}</div>${ring(l.score)}</div>
       <p>${esc(l.why)}</p>${l.tip ? `<p class="tip">Tip: ${esc(l.tip)}</p>` : ""}
       <div class="pieces">${pieces.length ? pieces.map(p => `<span>${esc(p.name)}</span>`).join("") : `<span>These pieces were removed from your closet</span>`}</div>
@@ -420,7 +440,11 @@ function burst(board) {
   b.innerHTML = `<path d="${HEART_PATH}"/>`;
   board.appendChild(b); setTimeout(() => b.remove(), 850);
 }
-const rerender = () => { renderLooks(false); renderSaved(); };
+const rerender = () => {
+  const a = document.activeElement, typing = a?.closest?.("[data-rename]") ? a.closest(".view") : null;
+  renderLooks(false); renderSaved();
+  if (typing && S.renaming) { const inp = typing.querySelector(`[data-rename="${CSS.escape(S.renaming)}"] input`); if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); } }
+};
 async function runTryOn(id) {
   if (S.trying.has(id)) return;
   const copies = [...S.looks, ...S.saved].filter(l => l.id === id);
@@ -435,8 +459,26 @@ async function runTryOn(id) {
   } catch (e) { copies.forEach(l => l.tryErr = tryError(e)); }
   S.trying.delete(id); rerender();
 }
+document.addEventListener("submit", async e => {
+  const f = e.target.closest("[data-rename]"); if (!f) return;
+  e.preventDefault();
+  const id = f.dataset.rename, t = f.t.value.trim();
+  S.renaming = null; S.renameVal = null;
+  if (t) [...S.looks, ...S.saved].filter(l => l.id === id).forEach(l => l.title = t);
+  rerender();
+  const s = S.saved.find(l => l.id === id);
+  if (t && s) { try { await dbPut("saved", s); } catch (err) { $("#ostatus").textContent = "Couldn't save the new name."; } }
+});
+document.addEventListener("keydown", e => { if (e.key === "Escape" && S.renaming) { S.renaming = null; S.renameVal = null; rerender(); } });
+document.addEventListener("input", e => { if (e.target.closest("[data-rename]")) S.renameVal = e.target.value; });
 let lastTap = {t: 0, id: ""};
 document.addEventListener("click", e => {
+  const rb = e.target.closest("[data-ren]");
+  if (rb) {
+    const view = rb.closest(".view"); S.renaming = rb.dataset.ren; S.renameVal = null; rerender();
+    const inp = view.querySelector(`[data-rename="${CSS.escape(S.renaming)}"] input`); inp?.focus(); inp?.select(); return;
+  }
+  if (e.target.closest("[data-rename]")) return;
   const tb = e.target.closest("[data-try]");
   if (tb) { runTryOn(tb.dataset.try); return; }
   const fb = e.target.closest("[data-flip]");
@@ -509,7 +551,19 @@ $("#go").addEventListener("click", async () => {
   btn.disabled = false; btn.innerHTML = `${SPARK}<span>${S.looks.length ? "Style me again" : "Style me"}</span>`;
   renderLooks(true);
   if (S.looks.length) $("#looks").scrollIntoView({behavior: "smooth", block: "start"});
+  autoTryOn(S.looks.map(l => l.id));
 });
+// after Claude styles you, dress your photo in every look (two at a time)
+async function autoTryOn(ids) {
+  if (!ids.length) return;
+  if (!getGKey() || !S.profile.photo) {
+    $("#ostatus").textContent += getGKey() ? " Add a photo of yourself in Me to see these on you." : " Add a Google key in Me to see these on you.";
+    return;
+  }
+  const queue = [...ids];
+  const worker = async () => { while (queue.length) { const id = queue.shift(); if (S.looks.some(l => l.id === id) && !S.looks.find(l => l.id === id).tryon) await runTryOn(id); } };
+  await Promise.all([worker(), worker()]);
+}
 
 /* ================= start ================= */
 async function load() {

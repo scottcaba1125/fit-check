@@ -167,6 +167,9 @@ nav button[aria-current=page] svg{stroke:url(#holo);filter:drop-shadow(0 0 6px r
 .me.trying::after{content:"";position:absolute;left:0;right:0;height:120px;top:-120px;background:linear-gradient(180deg,transparent,rgba(215,169,255,.4),transparent);animation:beam 1.8s ease-in-out infinite}
 .tryrow{margin-top:14px}.tryrow button{min-height:42px;padding:0 16px;font-size:15px}.tryrow svg{width:18px;height:18px}
 .tryst{margin:8px 0 0;color:var(--err)}.tryst:empty{display:none}
+.pen{min-height:32px;width:32px;padding:0;margin-left:4px;vertical-align:middle;background:var(--chip);color:var(--mute);border:1px solid var(--line)}
+.pen svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.rename{display:flex;gap:8px;margin-top:2px}.rename input{padding:9px 12px;border-radius:12px;font-weight:700}.rename button{min-height:42px;padding:0 16px}
 </style>
 </head>
 <body>
@@ -231,7 +234,7 @@ nav button[aria-current=page] svg{stroke:url(#holo);filter:drop-shadow(0 0 6px r
       <div class="row" style="margin-top:12px"><button id="saveKey">Save key</button><span class="note" id="kstatus" role="status"></span></div>
       <div class="sep"></div>
       <h3>Try-on connection</h3>
-      <p class="note">Claude can't draw pictures, so "Try it on me" uses Google's Gemini image model to put the outfit on your photo. Get a key at <a href="https://aistudio.google.com/apikey">aistudio.google.com/apikey</a>. Image generation usually needs billing turned on for that key, and costs a few cents per try-on. The key is stored only on this phone and sent only to Google.</p>
+      <p class="note">Claude can't draw pictures, so after Claude styles you, the app uses Google's Gemini image model to put each outfit on your photo automatically. Get a key at <a href="https://aistudio.google.com/apikey">aistudio.google.com/apikey</a>. Image generation usually needs billing turned on for that key, and costs a few cents per try-on. The key is stored only on this phone and sent only to Google.</p>
       <label class="f" for="gkey">Google AI Studio key</label>
       <input id="gkey" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="AIza…">
       <div class="row" style="margin-top:12px"><button id="saveGKey">Save key</button><span class="note" id="gstatus" role="status"></span></div>
@@ -268,6 +271,6 @@ nav button[aria-current=page] svg{stroke:url(#holo);filter:drop-shadow(0 0 6px r
   </div>
 </div>
 
-<script type="module" src="app.js?v=4"></script>
+<script type="module" src="app.js?v=5"></script>
 </body>
 </html>

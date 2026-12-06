@@ -348,11 +348,11 @@ function cutCanvas(im, maskSrc) {
   out.getContext("2d").drawImage(c, x0, y0, cw, ch, 0, 0, cw, ch);
   return {c: out, lum: n ? lum / n : 128};
 }
-// White product card; very pale pieces (a white tee) get a soft grey card so they don't vanish.
+// White product card; white and very pale pieces get a dark grey card so they stand out.
 function composeCard(im, maskSrc) {
   const cut = cutCanvas(im, maskSrc); if (!cut) return null;
   const W = 480, H = 640, o = mk(W, H), x = o.getContext("2d");
-  x.fillStyle = cut.lum > 205 ? "#e3e3e7" : "#ffffff"; x.fillRect(0, 0, W, H);
+  x.fillStyle = cut.lum > 190 ? "#3b3b40" : "#ffffff"; x.fillRect(0, 0, W, H);
   const k = Math.min(W * .8 / cut.c.width, H * .8 / cut.c.height, 3), dw = cut.c.width * k, dh = cut.c.height * k;
   x.shadowColor = "rgba(0,0,0,.16)"; x.shadowBlur = 24; x.shadowOffsetY = 10; x.imageSmoothingQuality = "high";
   x.drawImage(cut.c, (W - dw) / 2, (H - dh) / 2, dw, dh);
@@ -360,11 +360,57 @@ function composeCard(im, maskSrc) {
 }
 /* AI background removal: a segmentation model that runs on the phone itself (no photo leaves it).
    The model (~40 MB) downloads once and is cached; if it can't load, the colour cutter above is used. */
-const CUT_V = 2;
+const CUT_V = 3;
 const BG_LIB = "https://esm.sh/@imgly/background-removal@1.7.0";
 let bgLib = null;
 const bgRemove = () => bgLib || (bgLib = import(BG_LIB).catch(e => { bgLib = null; throw e; }));
-async function aiMask(im) {
+/* Hangers and hooks are thin; clothes are not. Shave off everything thinner than about 2.5% of the photo
+   (an "opening"), keep the big piece(s), then give back the garment's own fine edge within that distance. */
+function dropHanger(d, W, H) {
+  const N = W * H, r = Math.max(3, Math.round(Math.max(W, H) * .012));
+  const m = new Uint8Array(N); for (let i = 0; i < N; i++) m[i] = d[i * 4 + 3] > 128 ? 1 : 0;
+  // square min/max filter of radius r, done as two 1-D passes with running counts
+  const pass = (src, want, horiz, r) => {
+    const out = new Uint8Array(N), [L, M] = horiz ? [W, H] : [H, W];
+    for (let a = 0; a < M; a++) {
+      const at = b => horiz ? a * W + b : b * W + a;
+      let n = 0;
+      for (let b = 0; b < Math.min(r, L); b++) n += src[at(b)] === want;
+      for (let b = 0; b < L; b++) {
+        if (b + r < L) n += src[at(b + r)] === want;
+        if (b - r - 1 >= 0) n -= src[at(b - r - 1)] === want;
+        out[at(b)] = n > 0 ? want : 1 - want;
+      }
+    }
+    return out;
+  };
+  const erode = (a, k) => pass(pass(a, 0, true, k), 0, false, k), dilate = (a, k) => pass(pass(a, 1, true, k), 1, false, k);
+  const body = dilate(erode(m, r), r);
+  // keep only the main piece(s); a hook cut loose from the shoulders is dropped
+  const lab = new Int32Array(N).fill(-1), Q = new Int32Array(N), areas = [];
+  for (let s0 = 0; s0 < N; s0++) {
+    if (!body[s0] || lab[s0] >= 0) continue;
+    const id = areas.length; let qh = 0, qt = 0; Q[qt++] = s0; lab[s0] = id;
+    while (qh < qt) { const i = Q[qh++], x = i % W;
+      for (const j of [x > 0 ? i - 1 : -1, x < W - 1 ? i + 1 : -1, i - W, i + W])
+        if (j >= 0 && j < N && body[j] && lab[j] < 0) { lab[j] = id; Q[qt++] = j; } }
+    areas.push(qt);
+  }
+  if (!areas.length) return;
+  const big = Math.max(...areas);
+  for (let i = 0; i < N; i++) body[i] = body[i] && areas[lab[i]] >= big * .15 ? 1 : 0;
+  const near = dilate(body, Math.max(1, r >> 1));  // give back a little edge, not the hanger's tips
+  let kept = 0; for (let i = 0; i < N; i++) kept += near[i] && m[i];
+  if (kept < N * .02) return;                       // never wipe out a piece that is itself thin
+  for (let i = 0; i < N; i++) if (!near[i]) d[i * 4 + 3] = 0;
+  // the hook sits above the shoulders: clear rows above the first one that is at least 30% as wide as the piece
+  // (a hood is wider than that, so it stays)
+  const width = new Int32Array(H); let widest = 0;
+  for (let y = 0; y < H; y++) { let a = W, b = -1; for (let x = 0; x < W; x++) if (d[(y * W + x) * 4 + 3] > 128) { if (x < a) a = x; b = x; } width[y] = b < 0 ? 0 : b - a + 1; widest = Math.max(widest, width[y]); }
+  let top = 0; while (top < H && width[top] < widest * .3) top++;
+  for (let y = 0; y < top; y++) for (let x = 0; x < W; x++) d[(y * W + x) * 4 + 3] = 0;
+}
+async function aiMask(im, cat) {
   const {removeBackground} = await bgRemove();
   const [w, h] = dimsOf(im), c = mk(w, h); c.getContext("2d").drawImage(im, 0, 0, w, h);
   const blob = await new Promise(r => c.toBlob(r, "image/png"));
@@ -375,15 +421,16 @@ async function aiMask(im) {
   const id = x.getImageData(0, 0, W, H), d = id.data; let area = 0;
   for (let i = 0; i < d.length; i += 4) { d[i] = d[i + 1] = d[i + 2] = 0; if (d[i + 3] > 128) area++; }   // keep only the alpha
   if (area < W * H * .02) throw new Error("nothing found");
+  if (!["belt", "shoes"].includes(cat)) dropHanger(d, W, H);
   x.putImageData(id, 0, 0);
   return m;
 }
-async function bestMask(im, box) {
-  try { return {mask: await aiMask(im), rough: false}; }
+async function bestMask(im, box, cat) {
+  try { return {mask: await aiMask(im, cat), rough: false}; }
   catch (e) { console.warn("AI cut-out unavailable, using colour cutter:", e); return segment(im, box); }
 }
-async function makeCut(src, box) {
-  const im = await loadImg(src), {mask, rough} = await bestMask(im, box);
+async function makeCut(src, box, cat) {
+  const im = await loadImg(src), {mask, rough} = await bestMask(im, box, cat);
   const img = composeCard(im, mask);
   return img ? {img, mask: mask.toDataURL("image/png"), rough, cutV: CUT_V} : null;
 }
@@ -460,7 +507,7 @@ $("#add").addEventListener("change", async e => {
       S.items.unshift(item); renderCloset();
       try { const t = await tagItem(src); Object.assign(item, t, {category: normCat(t.category)}); }
       catch (err) { warned = aiError(err); }
-      const cut = await makeCut(src, item.box).catch(() => null);
+      const cut = await makeCut(src, item.box, item.category).catch(() => null);
       if (cut) { if (cut.rough) rough++; Object.assign(item, {img: cut.img, mask: cut.mask, cutV: cut.cutV}); }
       item.tagging = false;
       await putItem(item);
@@ -477,7 +524,7 @@ $("#clean").addEventListener("click", async () => {
   for (const i of todo) {
     $("#cstatus").textContent = `Cleaning up ${++done} of ${todo.length}…`;
     try {
-      const src = i.src || i.img, cut = await makeCut(src, i.box);
+      const src = i.src || i.img, cut = await makeCut(src, i.box, i.category);
       if (cut) { Object.assign(i, {src, img: cut.img, mask: cut.mask, cutV: cut.cutV}); await putItem(i); }
     } catch (e) {}
     cleaning.delete(i.id); renderCloset();
@@ -534,7 +581,7 @@ $("#bRestore").addEventListener("click", () => setMode("restore"));
 $("#bRecut").addEventListener("click", async () => {
   const i = S.items.find(x => x.id === S.editId); if (!i || !ED.im) return;
   const b = $("#bRecut"); b.disabled = true; $("#sMsg").textContent = "Cutting it out… (the first time downloads the cutter, about 40 MB)";
-  const {mask, rough} = await bestMask(ED.im, i.box);
+  const {mask, rough} = await bestMask(ED.im, i.box, i.category);
   ED.mask = mask; ED.dirty = true; ED.keepOrig = false; drawEdit(); b.disabled = false;
   $("#sMsg").textContent = rough ? "Busy background — brush away what's left, then Save." : "Cut out. Brush to touch up, then Save.";
 });

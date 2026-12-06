@@ -555,6 +555,7 @@ $("#closet").addEventListener("click", async e => {
   S.editId = i.id; $("#sName").value = i.name || ""; $("#sCat").value = i.category; $("#sColor").value = i.color || "";
   $("#sDel").textContent = "Delete"; $("#sMsg").textContent = i.mask ? "Brush over leftover background to erase it, or over the piece to bring it back." : "Tap Auto cut again to remove the background.";
   Object.assign(ED, {dirty: false, keepOrig: false, im: null}); setMode("erase");
+  $("#bOld").hidden = !(i.cutV >= 2 && !i.noCut);   // pieces the AI cutter redid can go back to the earlier cut
   $("#sheet").classList.add("on");
   try {
     const im = await loadImg(i.src || i.img), mask = i.mask ? await loadImg(i.mask) : null;
@@ -584,6 +585,13 @@ $("#bRecut").addEventListener("click", async () => {
   const {mask, rough} = await bestMask(ED.im, i.box, i.category);
   ED.mask = mask; ED.dirty = true; ED.keepOrig = false; drawEdit(); b.disabled = false;
   $("#sMsg").textContent = rough ? "Busy background — brush away what's left, then Save." : "Cut out. Brush to touch up, then Save.";
+});
+// The earlier cutter gives the same result every time from the same photo, so this rebuilds the old cut-out exactly
+// (touch-ups brushed by hand before the clean-up can't be brought back).
+$("#bOld").addEventListener("click", () => {
+  const i = S.items.find(x => x.id === S.editId); if (!i || !ED.im) return;
+  ED.mask = segment(ED.im, i.box).mask; ED.dirty = true; ED.keepOrig = false; drawEdit();
+  $("#sMsg").textContent = "Back to the earlier cut-out. Tap Save to keep it.";
 });
 $("#bOrig").addEventListener("click", () => {
   if (!ED.im) return; ED.mask = fullMask(ED.im); ED.dirty = true; ED.keepOrig = true; drawEdit();

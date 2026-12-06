@@ -1136,6 +1136,23 @@ async function load() {
   if (profile) S.profile = {photo: "", style: "", ...profile};
   renderCloset(); renderMe(); renderSaved(); renderLooks(false);
 }
+/* ================= updates =================
+   iPhone home-screen apps can keep showing an old copy of the page. Each time the app opens (or comes back
+   to the front) it asks GitHub for the newest page, and if that names a newer app.js it reloads onto it. */
+const APP_V = new URL(import.meta.url).searchParams.get("v") || "?";
+$("#appver").textContent = `Fit Check version ${APP_V}`;
+async function checkForUpdate() {
+  try {
+    const html = await (await fetch(`./?check=${Date.now()}`, {cache: "no-store"})).text();
+    const latest = html.match(/app\.js\?v=(\w+)/)?.[1];
+    if (!latest || latest === APP_V) return;
+    if (sessionStorage.getItem("fc_upd") === latest) return;   // tried once already; don't loop
+    sessionStorage.setItem("fc_upd", latest);
+    location.replace(`./?v=${latest}`);
+  } catch (e) {}
+}
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") checkForUpdate(); });
+checkForUpdate();
 (async () => {
   try { navigator.storage?.persist?.(); } catch (e) {}
   try { await load(); } catch (e) { $("#cstatus").textContent = "This browser can't store your closet."; }

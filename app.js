@@ -130,6 +130,7 @@ async function pickImageModel() {
   return best;
 }
 const inline = dataUrl => ({inline_data: {mime_type: dataUrl.slice(5, dataUrl.indexOf(";")), data: dataUrl.split(",")[1]}});
+const TRY_V = 2;   // 2 = made with the full-length / layering rules; older pictures get redone
 async function tryOn(look) {
   if (!getGKey()) throw {code: "nogkey"};
   if (!S.profile.photo) throw {code: "nophoto"};
@@ -137,11 +138,17 @@ async function tryOn(look) {
     .sort((a, b) => ORDER.indexOf(a.category) - ORDER.indexOf(b.category));
   if (!pieces.length) throw {code: "gem", message: "These pieces were removed from your closet."};
   const parts = [{text: "IMAGE 1 — the person:"}, inline(S.profile.photo)];
-  pieces.forEach((p, n) => parts.push({text: `IMAGE ${n + 2} — garment: ${p.name} (${CAT_LABEL[p.category] || p.category}${p.color ? ", " + p.color : ""}${p.fit ? ", " + p.fit + " fit" : ""})`}, inline(p.img)));
-  parts.push({text: `Virtual try-on. Create one photorealistic photo of the exact same person from IMAGE 1 wearing this complete outfit: ${pieces.map(p => p.name).join(", ")}.
+  // The person doesn't wear cropped clothes: drop "cropped" from names and fit tags so the model never reads it.
+  const unCrop = t => String(t || "").replace(/\b(cropped|crop)\b\s*/gi, "").replace(/\s{2,}/g, " ").replace(/^[\s,]+|[\s,]+$/g, "");
+  const tops = pieces.filter(p => TOPS.includes(p.category) || p.category === "outerwear");
+  const layered = tops.length > 1;
+  pieces.forEach((p, n) => { const fit = unCrop(p.fit); parts.push({text: `IMAGE ${n + 2} — garment: ${unCrop(p.name) || p.name} (${CAT_LABEL[p.category] || p.category}${p.color ? ", " + p.color : ""}${fit ? ", " + fit + " fit" : ""})`}, inline(p.img)); });
+  parts.push({text: `Virtual try-on. Create one photorealistic photo of the exact same person from IMAGE 1 wearing this complete outfit: ${pieces.map(p => unCrop(p.name) || p.name).join(", ")}.
 - Keep the person identical: same face, hair, skin tone, body shape, height and proportions. Keep the same pose, camera angle, lighting and background where possible.
 - Replace whatever they are currently wearing with ONLY the garments shown in images 2 onwards. Reproduce each garment faithfully: exact colour, pattern, fabric texture, logos, collar, buttons and length.
 - Dress them the way a stylist would: layers in a natural order (jacket or quarter zip over the shirt, tie under the collar, belt at the waist). ${look.tip ? `Styling note: ${look.tip}` : ""}
+- GARMENT LENGTH — very important: none of these clothes are cropped. Every top (t-shirt, shirt, quarter zip, sweater, jacket) is regular full length: its hem sits at the hips, covering the waistband of the pants or shorts. The garment photos are cut-outs and can make a piece look shorter than it is, so set each length from the person's own torso, not from the photo's proportions.${layered ? `
+- LAYERING: the outer layer (${tops.filter(p => ["outerwear", "quarterzip"].includes(p.category)).map(p => unCrop(p.name) || p.name).join(", ") || "the top layer"}) is worn over the shirt underneath and is the SAME length as that shirt or slightly LONGER. Its hem must never end above the shirt's hem — the shirt must not show below the outer layer, and no midriff or waistband gap may show between the layers.` : ""}
 - Show the full outfit head to toe, including the shoes, if the frame allows. Realistic drape, folds and fit for their body — no mannequin look, no text, no collage.`});
   const model = getGModel();
   const body = {contents: [{role: "user", parts}], generationConfig: {responseModalities: ["IMAGE"], imageConfig: {aspectRatio: "3:4"}}};
@@ -859,13 +866,13 @@ $("#tryme").addEventListener("click", async () => {
     const img = await tryOn({itemIds: on.map(i => i.id), tip: S.pick?.tip || ""});
     if (selected().map(i => i.id).join(",") === sig) {
       S.try.ai = img; S.try.showAi = true; st.textContent = "";
-      if (S.pick) { S.pick.tryon = img; $("#verdict").innerHTML = lookCard(S.pick, 0, false, true); fillRings($("#verdict")); }
+      if (S.pick) { S.pick.tryon = img; S.pick.tryV = TRY_V; $("#verdict").innerHTML = lookCard(S.pick, 0, false, true); fillRings($("#verdict")); }
     }
   } catch (e) { st.className = "status err"; st.textContent = tryError(e); }
   S.try.aiBusy = false; renderStage();
 });
 $("#tflip").addEventListener("click", () => { S.try.showAi = !S.try.showAi; renderStage(); });
-const newPick = extra => ({id: newId("l"), title: "My pick", why: "", tip: "", occasion: "Your pick", score: 0, palette: [], itemIds: selected().map(i => i.id), ...(S.try.ai ? {tryon: S.try.ai} : {}), ...extra});
+const newPick = extra => ({id: newId("l"), title: "My pick", why: "", tip: "", occasion: "Your pick", score: 0, palette: [], itemIds: selected().map(i => i.id), ...(S.try.ai ? {tryon: S.try.ai, tryV: TRY_V} : {}), ...extra});
 $("#rate").addEventListener("click", async () => {
   const st = $("#tstatus"); st.className = "status";
   const on = selected();
@@ -890,7 +897,7 @@ $("#tsave").addEventListener("click", async () => {
   const st = $("#tstatus"); st.className = "status";
   if (selected().length < 2) { st.className = "status err"; st.textContent = "Put on at least two pieces first."; return; }
   if (!S.pick) S.pick = newPick();
-  if (S.try.ai) S.pick.tryon = S.try.ai;
+  if (S.try.ai) Object.assign(S.pick, {tryon: S.try.ai, tryV: TRY_V});
   await setHeart(S.pick.id, true);
   st.textContent = "Saved to your looks.";
 });
@@ -1005,7 +1012,7 @@ async function runTryOn(id) {
   S.trying.add(id); S.orig.delete(id); rerender();
   try {
     const img = await tryOn(copies[0]);
-    copies.forEach(l => l.tryon = img);
+    copies.forEach(l => { l.tryon = img; l.tryV = TRY_V; });
     const s = S.saved.find(l => l.id === id);
     if (s) await dbPut("saved", s);
   } catch (e) { copies.forEach(l => l.tryErr = tryError(e)); }
@@ -1129,6 +1136,19 @@ async function recard() {
     } catch (e) {}
   }
 }
+// Saved looks whose try-on picture was made before the length fix get redone once, two at a time.
+async function redoOldTryOns() {
+  const old = S.saved.filter(l => l.tryon && (l.tryV || 1) < TRY_V && (l.itemIds || []).some(id => S.items.some(i => i.id === id)));
+  if (!old.length || !getGKey() || !S.profile.photo) return;
+  const st = $("#sstatus"), total = old.length; let done = 0;
+  const say = () => { st.textContent = done < total ? `Fixing the length on ${total} older try-on picture${total === 1 ? "" : "s"}… ${done} of ${total} done.` : `Fixed ${total} older try-on picture${total === 1 ? "" : "s"}.`; };
+  say();
+  const queue = old.map(l => l.id);
+  const worker = async () => { while (queue.length) { await runTryOn(queue.shift()); done++; say(); } };
+  await Promise.all([worker(), worker()]);
+  const failed = S.saved.filter(l => l.tryErr).length;
+  if (failed) st.textContent = `Fixed ${total - failed} of ${total}. The rest show why under their picture — tap Redo try-on to retry.`;
+}
 async function load() {
   const [items, saved, profile] = await Promise.all([dbAll("items"), dbAll("saved"), kvGet("profile")]);
   S.items = items.map(i => ({...i, category: normCat(i.category)})).sort((a, b) => (b.added || 0) - (a.added || 0));
@@ -1158,5 +1178,6 @@ checkForUpdate();
   try { await load(); } catch (e) { $("#cstatus").textContent = "This browser can't store your closet."; }
   show(!getKey() || !S.profile.photo ? "me" : S.items.length < 2 ? "closet" : "outfits");
   recard();
+  redoOldTryOns();
   if (needsCut().length) $("#cstatus").textContent = "New, sharper cut-outs: tap Clean up to redo your pieces (the first one downloads the cutter, about 40 MB).";
 })();

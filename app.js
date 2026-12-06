@@ -337,22 +337,29 @@ function cutCanvas(im, maskSrc) {
   const [w, h] = dimsOf(im), c = mk(w, h), x = c.getContext("2d", {willReadFrequently: true});
   x.imageSmoothingQuality = "high";
   x.drawImage(maskSrc, 0, 0, w, h); x.globalCompositeOperation = "source-in"; x.drawImage(im, 0, 0, w, h);
-  const d = x.getImageData(0, 0, w, h).data; let x0 = w, y0 = h, x1 = -1, y1 = -1, lum = 0, n = 0;
+  const d = x.getImageData(0, 0, w, h).data; let x0 = w, y0 = h, x1 = -1, y1 = -1, lum = 0, sat = 0, n = 0;
   for (let y = 0; y < h; y++) for (let X = 0; X < w; X++) {
     const i = (y * w + X) * 4, a = d[i + 3];
     if (a > 40) { if (X < x0) x0 = X; if (X > x1) x1 = X; if (y < y0) y0 = y; if (y > y1) y1 = y; }
-    if (a > 200) { lum += .299 * d[i] + .587 * d[i + 1] + .114 * d[i + 2]; n++; }
+    if (a > 200) { lum += .299 * d[i] + .587 * d[i + 1] + .114 * d[i + 2]; sat += Math.max(d[i], d[i + 1], d[i + 2]) - Math.min(d[i], d[i + 1], d[i + 2]); n++; }
   }
   if (x1 < 0) return null;
   const cw = x1 - x0 + 1, ch = y1 - y0 + 1, out = mk(cw, ch);
   out.getContext("2d").drawImage(c, x0, y0, cw, ch, 0, 0, cw, ch);
-  return {c: out, lum: n ? lum / n : 128};
+  return {c: out, lum: n ? lum / n : 128, sat: n ? sat / n : 0};
 }
-// White product card; white and very pale pieces get a dark grey card so they stand out.
-function composeCard(im, maskSrc) {
+// Grey product card; grey pieces go on a near-black card instead so they don't disappear into it.
+const CARD_V = 1, CARD_GREY = "#8e8e93", CARD_BLACK = "#0e0e10";
+const GREY_WORDS = /gr[ae]y|charcoal|silver|slate|heather|ash|graphite|pewter|smoke|stone/i;
+function cardColour(cut, colour) {
+  if (cut.lum < 55) return CARD_GREY;                                 // near-black pieces need the lighter card
+  const greyByEye = cut.sat < 22 && cut.lum >= 55 && cut.lum <= 205;  // little colour, middle brightness
+  return greyByEye || GREY_WORDS.test(colour || "") ? CARD_BLACK : CARD_GREY;
+}
+function composeCard(im, maskSrc, colour) {
   const cut = cutCanvas(im, maskSrc); if (!cut) return null;
   const W = 480, H = 640, o = mk(W, H), x = o.getContext("2d");
-  x.fillStyle = cut.lum > 190 ? "#3b3b40" : "#ffffff"; x.fillRect(0, 0, W, H);
+  x.fillStyle = cardColour(cut, colour); x.fillRect(0, 0, W, H);
   const k = Math.min(W * .8 / cut.c.width, H * .8 / cut.c.height, 3), dw = cut.c.width * k, dh = cut.c.height * k;
   x.shadowColor = "rgba(0,0,0,.16)"; x.shadowBlur = 24; x.shadowOffsetY = 10; x.imageSmoothingQuality = "high";
   x.drawImage(cut.c, (W - dw) / 2, (H - dh) / 2, dw, dh);
@@ -429,10 +436,10 @@ async function bestMask(im, box, cat) {
   try { return {mask: await aiMask(im, cat), rough: false}; }
   catch (e) { console.warn("AI cut-out unavailable, using colour cutter:", e); return segment(im, box); }
 }
-async function makeCut(src, box, cat) {
+async function makeCut(src, box, cat, colour) {
   const im = await loadImg(src), {mask, rough} = await bestMask(im, box, cat);
-  const img = composeCard(im, mask);
-  return img ? {img, mask: mask.toDataURL("image/png"), rough, cutV: CUT_V} : null;
+  const img = composeCard(im, mask, colour);
+  return img ? {img, mask: mask.toDataURL("image/png"), rough, cutV: CUT_V, cardV: CARD_V} : null;
 }
 async function locate(src) {
   try {
@@ -507,8 +514,8 @@ $("#add").addEventListener("change", async e => {
       S.items.unshift(item); renderCloset();
       try { const t = await tagItem(src); Object.assign(item, t, {category: normCat(t.category)}); }
       catch (err) { warned = aiError(err); }
-      const cut = await makeCut(src, item.box, item.category).catch(() => null);
-      if (cut) { if (cut.rough) rough++; Object.assign(item, {img: cut.img, mask: cut.mask, cutV: cut.cutV}); }
+      const cut = await makeCut(src, item.box, item.category, item.color).catch(() => null);
+      if (cut) { if (cut.rough) rough++; Object.assign(item, {img: cut.img, mask: cut.mask, cutV: cut.cutV, cardV: cut.cardV}); }
       item.tagging = false;
       await putItem(item);
       renderCloset();
@@ -524,8 +531,8 @@ $("#clean").addEventListener("click", async () => {
   for (const i of todo) {
     $("#cstatus").textContent = `Cleaning up ${++done} of ${todo.length}…`;
     try {
-      const src = i.src || i.img, cut = await makeCut(src, i.box, i.category);
-      if (cut) { Object.assign(i, {src, img: cut.img, mask: cut.mask, cutV: cut.cutV}); await putItem(i); }
+      const src = i.src || i.img, cut = await makeCut(src, i.box, i.category, i.color);
+      if (cut) { Object.assign(i, {src, img: cut.img, mask: cut.mask, cutV: cut.cutV, cardV: cut.cardV}); await putItem(i); }
     } catch (e) {}
     cleaning.delete(i.id); renderCloset();
   }
@@ -602,11 +609,14 @@ $("#sCancel").addEventListener("click", closeSheet);
 $("#sheet").addEventListener("click", e => { if (e.target.id === "sheet") closeSheet(); });
 $("#sSave").addEventListener("click", async () => {
   const i = S.items.find(x => x.id === S.editId); if (!i) return closeSheet();
+  const oldColour = i.color || "";
   Object.assign(i, {name: $("#sName").value.trim() || "Piece", category: $("#sCat").value, color: $("#sColor").value.trim()});
   if (ED.dirty && ED.im) {
     const src = i.src || i.img;
     if (ED.keepOrig) Object.assign(i, {src, img: src, mask: "", noCut: true});
-    else { const img = composeCard(ED.im, ED.mask); if (img) Object.assign(i, {src, img, mask: ED.mask.toDataURL("image/png"), noCut: false, cutV: CUT_V}); }
+    else { const img = composeCard(ED.im, ED.mask, i.color); if (img) Object.assign(i, {src, img, mask: ED.mask.toDataURL("image/png"), noCut: false, cutV: CUT_V, cardV: CARD_V}); }
+  } else if (i.color !== oldColour && i.mask && !i.noCut) {
+    try { const img = composeCard(await loadImg(i.src || i.img), await loadImg(i.mask), i.color); if (img) i.img = img; } catch (e) {}
   }
   closeSheet(); renderCloset(); await putItem(i);
   if (Object.values(S.try.sel).includes(i.id)) renderStage();
@@ -1110,6 +1120,15 @@ async function autoTryOn(ids) {
 }
 
 /* ================= start ================= */
+// put pieces cut out before the grey cards onto the new card colour, reusing their saved cut-out
+async function recard() {
+  for (const i of S.items.filter(i => i.src && i.mask && !i.noCut && (i.cardV || 0) < CARD_V)) {
+    try {
+      const img = composeCard(await loadImg(i.src || i.img), await loadImg(i.mask), i.color);
+      if (img) { Object.assign(i, {img, cardV: CARD_V}); await putItem(i); renderCloset(); }
+    } catch (e) {}
+  }
+}
 async function load() {
   const [items, saved, profile] = await Promise.all([dbAll("items"), dbAll("saved"), kvGet("profile")]);
   S.items = items.map(i => ({...i, category: normCat(i.category)})).sort((a, b) => (b.added || 0) - (a.added || 0));
@@ -1121,5 +1140,6 @@ async function load() {
   try { navigator.storage?.persist?.(); } catch (e) {}
   try { await load(); } catch (e) { $("#cstatus").textContent = "This browser can't store your closet."; }
   show(!getKey() || !S.profile.photo ? "me" : S.items.length < 2 ? "closet" : "outfits");
+  recard();
   if (needsCut().length) $("#cstatus").textContent = "New, sharper cut-outs: tap Clean up to redo your pieces (the first one downloads the cutter, about 40 MB).";
 })();

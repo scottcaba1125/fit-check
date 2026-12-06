@@ -358,10 +358,34 @@ function composeCard(im, maskSrc) {
   x.drawImage(cut.c, (W - dw) / 2, (H - dh) / 2, dw, dh);
   return o.toDataURL("image/jpeg", .86);
 }
+/* AI background removal: a segmentation model that runs on the phone itself (no photo leaves it).
+   The model (~40 MB) downloads once and is cached; if it can't load, the colour cutter above is used. */
+const CUT_V = 2;
+const BG_LIB = "https://esm.sh/@imgly/background-removal@1.7.0";
+let bgLib = null;
+const bgRemove = () => bgLib || (bgLib = import(BG_LIB).catch(e => { bgLib = null; throw e; }));
+async function aiMask(im) {
+  const {removeBackground} = await bgRemove();
+  const [w, h] = dimsOf(im), c = mk(w, h); c.getContext("2d").drawImage(im, 0, 0, w, h);
+  const blob = await new Promise(r => c.toBlob(r, "image/png"));
+  const out = await loadImg(URL.createObjectURL(await removeBackground(blob, {model: "isnet_quint8", output: {format: "image/png"}})));
+  const W = Math.round(w * Math.min(1, 640 / Math.max(w, h))), H = Math.round(h * W / w);
+  const m = mk(W, H), x = m.getContext("2d", {willReadFrequently: true});
+  x.drawImage(out, 0, 0, W, H); URL.revokeObjectURL(out.src);
+  const id = x.getImageData(0, 0, W, H), d = id.data; let area = 0;
+  for (let i = 0; i < d.length; i += 4) { d[i] = d[i + 1] = d[i + 2] = 0; if (d[i + 3] > 128) area++; }   // keep only the alpha
+  if (area < W * H * .02) throw new Error("nothing found");
+  x.putImageData(id, 0, 0);
+  return m;
+}
+async function bestMask(im, box) {
+  try { return {mask: await aiMask(im), rough: false}; }
+  catch (e) { console.warn("AI cut-out unavailable, using colour cutter:", e); return segment(im, box); }
+}
 async function makeCut(src, box) {
-  const im = await loadImg(src), {mask, rough} = segment(im, box);
+  const im = await loadImg(src), {mask, rough} = await bestMask(im, box);
   const img = composeCard(im, mask);
-  return img ? {img, mask: mask.toDataURL("image/png"), rough} : null;
+  return img ? {img, mask: mask.toDataURL("image/png"), rough, cutV: CUT_V} : null;
 }
 async function locate(src) {
   try {
@@ -398,7 +422,7 @@ function renderCats() {
   $("#cats").innerHTML = [["all", `All ${S.items.length}`], ...CATS.filter(c => c !== "other" || counts[c]).map(c => [c, `${CAT_LABEL[c]} ${counts[c] || 0}`])]
     .map(([k, l]) => `<button class="chip" data-c="${k}" aria-pressed="${S.cat === k}">${esc(l)}</button>`).join("");
 }
-const needsCut = () => S.items.filter(i => !i.tagging && !i.mask && !i.noCut && !cleaning.has(i.id));
+const needsCut = () => S.items.filter(i => !i.tagging && !i.noCut && (!i.mask || (i.cutV || 1) < CUT_V) && !cleaning.has(i.id));
 function renderCloset() {
   renderCats();
   const list = S.items.filter(i => S.cat === "all" || i.category === S.cat);
@@ -437,7 +461,7 @@ $("#add").addEventListener("change", async e => {
       try { const t = await tagItem(src); Object.assign(item, t, {category: normCat(t.category)}); }
       catch (err) { warned = aiError(err); }
       const cut = await makeCut(src, item.box).catch(() => null);
-      if (cut) { if (cut.rough) rough++; Object.assign(item, {img: cut.img, mask: cut.mask}); }
+      if (cut) { if (cut.rough) rough++; Object.assign(item, {img: cut.img, mask: cut.mask, cutV: cut.cutV}); }
       item.tagging = false;
       await putItem(item);
       renderCloset();
@@ -453,8 +477,8 @@ $("#clean").addEventListener("click", async () => {
   for (const i of todo) {
     $("#cstatus").textContent = `Cleaning up ${++done} of ${todo.length}…`;
     try {
-      const src = i.src || i.img, box = i.box || (getKey() ? await locate(src) : null), cut = await makeCut(src, box);
-      if (cut) { Object.assign(i, {src, img: cut.img, mask: cut.mask}, box ? {box} : {}); await putItem(i); }
+      const src = i.src || i.img, cut = await makeCut(src, i.box);
+      if (cut) { Object.assign(i, {src, img: cut.img, mask: cut.mask, cutV: cut.cutV}); await putItem(i); }
     } catch (e) {}
     cleaning.delete(i.id); renderCloset();
   }
@@ -509,10 +533,8 @@ $("#bErase").addEventListener("click", () => setMode("erase"));
 $("#bRestore").addEventListener("click", () => setMode("restore"));
 $("#bRecut").addEventListener("click", async () => {
   const i = S.items.find(x => x.id === S.editId); if (!i || !ED.im) return;
-  const b = $("#bRecut"); b.disabled = true; $("#sMsg").textContent = "Finding the piece…";
-  const box = i.box || (getKey() ? await locate(i.src || i.img) : null);
-  if (box) i.box = box;
-  const {mask, rough} = segment(ED.im, box);
+  const b = $("#bRecut"); b.disabled = true; $("#sMsg").textContent = "Cutting it out… (the first time downloads the cutter, about 40 MB)";
+  const {mask, rough} = await bestMask(ED.im, i.box);
   ED.mask = mask; ED.dirty = true; ED.keepOrig = false; drawEdit(); b.disabled = false;
   $("#sMsg").textContent = rough ? "Busy background — brush away what's left, then Save." : "Cut out. Brush to touch up, then Save.";
 });
@@ -529,7 +551,7 @@ $("#sSave").addEventListener("click", async () => {
   if (ED.dirty && ED.im) {
     const src = i.src || i.img;
     if (ED.keepOrig) Object.assign(i, {src, img: src, mask: "", noCut: true});
-    else { const img = composeCard(ED.im, ED.mask); if (img) Object.assign(i, {src, img, mask: ED.mask.toDataURL("image/png"), noCut: false}); }
+    else { const img = composeCard(ED.im, ED.mask); if (img) Object.assign(i, {src, img, mask: ED.mask.toDataURL("image/png"), noCut: false, cutV: CUT_V}); }
   }
   closeSheet(); renderCloset(); await putItem(i);
   if (Object.values(S.try.sel).includes(i.id)) renderStage();
@@ -1044,5 +1066,5 @@ async function load() {
   try { navigator.storage?.persist?.(); } catch (e) {}
   try { await load(); } catch (e) { $("#cstatus").textContent = "This browser can't store your closet."; }
   show(!getKey() || !S.profile.photo ? "me" : S.items.length < 2 ? "closet" : "outfits");
-  if (needsCut().length) $("#cstatus").textContent = "New: tap Clean up to put your existing pieces on white cards.";
+  if (needsCut().length) $("#cstatus").textContent = "New, sharper cut-outs: tap Clean up to redo your pieces (the first one downloads the cutter, about 40 MB).";
 })();
